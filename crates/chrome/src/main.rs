@@ -70,6 +70,9 @@ enum RendererStatus {
     Exited(String),
 }
 
+/// Where to place the 3D window: optional position and size, in logical pixels.
+type RendererGeometry = (Option<(f32, f32)>, Option<(f32, f32)>);
+
 struct Controls {
     focus: FocusHandle,
     prefs: Prefs,
@@ -79,14 +82,14 @@ struct Controls {
     renderer_status: RendererStatus,
     /// Bumped on every respawn, so events from an old renderer are ignored.
     renderer_generation: u64,
-    renderer_geometry: (Option<(f32, f32)>, Option<(f32, f32)>),
+    renderer_geometry: RendererGeometry,
     error: Option<(String, String)>,
     notice: Option<String>,
     slider_bounds: Rc<Cell<Bounds<Pixels>>>,
 }
 
 impl Controls {
-    fn new(window: &mut Window, cx: &mut Context<Self>, geometry: (Option<(f32, f32)>, Option<(f32, f32)>)) -> Self {
+    fn new(window: &mut Window, cx: &mut Context<Self>, geometry: RendererGeometry) -> Self {
         let prefs = Prefs::load();
         let texts = [
             prefs.lidar_ip.clone(),
@@ -340,10 +343,9 @@ impl Controls {
             "backspace" => changed = text.pop().is_some(),
             "enter" | "escape" => {
                 window.focus(&self.focus);
-                if f == Field::LidarIp || f == Field::LidarPort || f == Field::LocalPort {
-                    if ks.key == "enter" && !self.is_connected() {
-                        self.connect(cx);
-                    }
+                let connection_field = matches!(f, Field::LidarIp | Field::LidarPort | Field::LocalPort);
+                if connection_field && ks.key == "enter" && !self.is_connected() {
+                    self.connect(cx);
                 }
             }
             "v" if ks.modifiers.secondary() => {
@@ -871,8 +873,10 @@ fn handheld_status(h: &HandheldInfo) -> impl IntoElement {
             .child(status_line(GREEN, "● Tracking"))
             .child(caption(format!("{:.1} m travelled · {} frames", h.distance_travelled, h.frames_processed)))
             .child(caption(format!(
-                "ICP: {} matches, {} iterations, RMSE {:.3} m",
-                h.last_correspondences, h.last_iterations, h.last_rmse
+                "ICP: {} matches · {} iter · RMSE {:.1} cm",
+                h.last_correspondences,
+                h.last_iterations,
+                h.last_rmse * 100.0
             )));
         if h.frames_degraded > 0 {
             col = col.child(status_line(
@@ -991,7 +995,7 @@ fn thousands(n: usize) -> String {
     let s = n.to_string();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
     for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);

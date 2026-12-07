@@ -23,6 +23,8 @@ the original:
 - **new:** includes `l2sim`, a simulated L2 that streams realistic packets over UDP, so you can
   try the whole app, including handheld scanning, without the hardware
 
+![A handheld scan of l2sim's virtual room, seen from below, with the sensor path in yellow](docs/screenshot.png)
+
 ---
 
 ## 1. Connect the lidar

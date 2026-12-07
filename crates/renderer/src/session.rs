@@ -252,7 +252,7 @@ impl Session {
                 self.scan = None;
                 self.scan_points = Arc::new(Vec::new());
                 self.scan_trajectory.clear();
-                self.scan_name = "Handheld scan (recording)".into();
+                self.scan_name = "Handheld (recording)".into();
                 self.set_source(DisplaySource::Scan);
             }
         }

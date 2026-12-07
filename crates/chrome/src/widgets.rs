@@ -50,8 +50,9 @@ pub fn labeled(label: impl Into<SharedString>, value: impl IntoElement) -> Div {
         .justify_between()
         .gap_2()
         .min_h(px(22.))
-        .child(div().text_sm().text_color(color(SECONDARY)).child(label.into()))
-        .child(value)
+        // The label gives way (ellipsis) so a long value never pushes past the card edge.
+        .child(div().min_w_0().truncate().text_sm().text_color(color(SECONDARY)).child(label.into()))
+        .child(div().flex_none().child(value))
 }
 
 pub fn value_text(s: impl Into<SharedString>) -> Div {

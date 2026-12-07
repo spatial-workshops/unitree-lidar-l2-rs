@@ -407,14 +407,9 @@ impl ApplicationHandler<UserEvent> for App {
                 self.note_interaction();
             }
             WindowEvent::KeyboardInput {
-                event: KeyEvent { logical_key, state: ElementState::Pressed, .. }, ..
-            } => {
-                if let Key::Character(c) = &logical_key {
-                    if matches!(c.as_str(), "f" | "F" | "r" | "R") {
-                        self.reset_view();
-                    }
-                }
-            }
+                event: KeyEvent { logical_key: Key::Character(c), state: ElementState::Pressed, .. },
+                ..
+            } if matches!(c.as_str(), "f" | "F" | "r" | "R") => self.reset_view(),
             _ => {}
         }
     }
@@ -476,7 +471,7 @@ fn thousands(n: usize) -> String {
     let s = n.to_string();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
     for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
