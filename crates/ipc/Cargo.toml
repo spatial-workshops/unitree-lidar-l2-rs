@@ -1,0 +1,12 @@
+[package]
+name = "l2-ipc"
+description = "Line protocol between the L2 Viewer UI (chrome) and the 3D renderer process"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+lidar-kit = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

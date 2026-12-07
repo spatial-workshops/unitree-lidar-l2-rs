@@ -1,0 +1,90 @@
+//! End-to-end: simulated L2 bytes → framer → decoder → handheld odometry.
+
+use lidar_kit::odometry::{HandheldConfig, HandheldOdometry, HandheldPhase, ImuSample, TimedPoint};
+use lidar_kit::sim::{handheld_pose, FakeLidar};
+use lidar_kit::{LidarPacket, PacketFramer};
+
+#[test]
+fn simulated_packets_decode_onto_scene_surfaces() {
+    let mut lidar = FakeLidar::new(1);
+    let pose = |t: f64| handheld_pose(t, f64::INFINITY);
+    let mut framer = PacketFramer::new();
+    let mut stream = Vec::new();
+    for i in 0..20 {
+        stream.extend(lidar.point_packet(i as f64 / 216.0, 1.0 / 216.0, pose));
+        stream.extend(lidar.imu_packet(i as f64 / 216.0, pose));
+    }
+    stream.extend(lidar.version_packet());
+    stream.extend(FakeLidar::ack_packet(2, 0));
+    // Feed in odd-sized pieces to exercise reassembly.
+    let mut packets = Vec::new();
+    for chunk in stream.chunks(333) {
+        packets.extend(framer.feed(chunk));
+    }
+    let points: Vec<_> =
+        packets.iter().filter_map(|p| if let LidarPacket::Points(p) = p { Some(p) } else { None }).collect();
+    assert_eq!(points.len(), 20);
+    assert_eq!(packets.iter().filter(|p| matches!(p, LidarPacket::Imu(_))).count(), 20);
+    assert!(
+        matches!(packets.iter().find(|p| matches!(p, LidarPacket::Version(_))), Some(LidarPacket::Version(v)) if v.name == "L2-SIM")
+    );
+    assert!(matches!(packets.last(), Some(LidarPacket::Ack(a)) if a.succeeded() && a.command_type == 2));
+
+    let scene = &lidar.scene;
+    for packet in points {
+        for p in packet.points() {
+            // Every point lies on (or within noise of) the room shell or a box.
+            let v = glam::Vec3::new(p.x, p.y, p.z);
+            let room = (v - scene.room.lo).min(scene.room.hi - v).min_element().abs();
+            let boxes = scene.boxes.iter().map(|(b, _)| {
+                let d = (b.lo - v).max(v - b.hi);
+                d.max(glam::Vec3::ZERO).length() + d.max_element().min(0.0).abs()
+            });
+            let dist = boxes.fold(room, f32::min);
+            assert!(dist < 0.02, "point {v} is {dist} m from any surface");
+        }
+    }
+}
+
+#[test]
+fn odometry_tracks_simulated_packet_stream() {
+    let mut lidar = FakeLidar::new(7);
+    lidar.clock_offset = 500.0;
+    let pose = |t: f64| handheld_pose(t, 2.0);
+    let mut odometry = HandheldOdometry::new(HandheldConfig::default());
+    let mut framer = PacketFramer::new();
+    let (rate, imu_rate, seconds) = (216.0, 250.0, 12.0);
+    let (mut t_pts, mut t_imu) = (0.0f64, 0.0f64);
+    let mut timed: Vec<TimedPoint> = Vec::new();
+    while t_pts < seconds {
+        while t_imu <= t_pts {
+            framer.feed_with(&lidar.imu_packet(t_imu, pose), |p| {
+                if let LidarPacket::Imu(imu) = p {
+                    odometry.add_imu(&ImuSample::from(&imu));
+                }
+            });
+            t_imu += 1.0 / imu_rate;
+        }
+        framer.feed_with(&lidar.point_packet(t_pts, 1.0 / rate, pose), |p| {
+            if let LidarPacket::Points(pp) = p {
+                timed.clear();
+                pp.append_timed_points(&mut timed, 0.0, 100.0);
+                odometry.add_points(&timed);
+                odometry.process();
+            }
+        });
+        t_pts += 1.0 / rate;
+    }
+    odometry.flush();
+
+    let status = odometry.status().clone();
+    assert_eq!(status.phase, HandheldPhase::Tracking);
+    let truth = pose(seconds);
+    let err = (status.pose.translation - truth.translation).length();
+    println!(
+        "sim stream: {} frames, final position error {err:.3} m, travelled {:.2} m",
+        status.frames_processed, status.distance_travelled
+    );
+    assert!(status.frames_processed > 50);
+    assert!(err < 0.1, "final position error {err} m");
+}

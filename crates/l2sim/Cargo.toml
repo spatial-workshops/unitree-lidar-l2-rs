@@ -1,0 +1,10 @@
+[package]
+name = "l2sim"
+description = "Simulated Unitree L2 that streams synthetic packets over UDP, for testing without hardware"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+lidar-kit = { workspace = true }

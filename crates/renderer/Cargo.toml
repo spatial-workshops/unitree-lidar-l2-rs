@@ -1,0 +1,19 @@
+[package]
+name = "l2-viewer-renderer"
+description = "L2 Viewer 3D window (winit + wgpu); also owns the lidar connection and scans"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+env_logger = { workspace = true }
+glam = "0.30"
+l2-ipc = { workspace = true }
+lidar-kit = { workspace = true }
+log = { workspace = true }
+pollster = "0.3"
+wgpu = "31"
+winit = "0.30"

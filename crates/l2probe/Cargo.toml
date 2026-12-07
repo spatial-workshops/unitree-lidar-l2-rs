@@ -1,0 +1,10 @@
+[package]
+name = "l2probe"
+description = "Command-line check that the Unitree L2 is reachable and streaming"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+lidar-kit = { workspace = true }

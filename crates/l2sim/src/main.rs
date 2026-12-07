@@ -1,0 +1,139 @@
+//! `l2sim`: pretends to be a Unitree L2 on the local machine.
+//!
+//! Listens for commands on the lidar port (default 127.0.0.1:6101) and streams point and IMU
+//! packets to the host port (default 127.0.0.1:6201) while the "motor" runs. Point the viewer
+//! at lidar IP 127.0.0.1 to use it.
+
+use lidar_kit::protocol::{packet_type, HEADER_MAGIC, HEADER_SIZE};
+use lidar_kit::sim::{handheld_pose, FakeLidar};
+use std::net::{SocketAddr, UdpSocket};
+use std::time::{Duration, Instant};
+
+struct Args {
+    listen: SocketAddr,
+    host: SocketAddr,
+    handheld: bool,
+    still: f64,
+    rate: f64,
+}
+
+fn usage() -> ! {
+    eprintln!(
+        "usage: l2sim [--listen 127.0.0.1:6101] [--host 127.0.0.1:6201] [--handheld] [--still SECONDS] [--rate PACKETS_PER_SEC]\n\
+         \n\
+         --handheld   move the virtual sensor along a slow loop (after --still seconds, default 3)\n\
+         --rate       point packets per second (default 216, like the real L2)"
+    );
+    std::process::exit(2)
+}
+
+fn parse_args() -> Args {
+    let mut a = Args {
+        listen: "127.0.0.1:6101".parse().unwrap(),
+        host: "127.0.0.1:6201".parse().unwrap(),
+        handheld: false,
+        still: 3.0,
+        rate: 216.0,
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        let mut val = || it.next().unwrap_or_else(|| usage());
+        match arg.as_str() {
+            "--listen" => a.listen = val().parse().unwrap_or_else(|_| usage()),
+            "--host" => a.host = val().parse().unwrap_or_else(|_| usage()),
+            "--handheld" => a.handheld = true,
+            "--still" => a.still = val().parse().unwrap_or_else(|_| usage()),
+            "--rate" => a.rate = val().parse().unwrap_or_else(|_| usage()),
+            _ => usage(),
+        }
+    }
+    a
+}
+
+fn main() -> std::io::Result<()> {
+    let args = parse_args();
+    let socket = UdpSocket::bind(args.listen)?;
+    socket.set_read_timeout(Some(Duration::from_millis(1)))?;
+    eprintln!(
+        "l2sim: listening on {}, streaming to {} ({} mode)",
+        args.listen,
+        args.host,
+        if args.handheld { "handheld" } else { "static" }
+    );
+
+    let mut lidar = FakeLidar::new(0x5EED);
+    lidar.clock_offset = 1_000.0;
+    let start = Instant::now();
+    let mut motor_since: Option<f64> = Some(0.0); // the real L2 spins on power-up
+    let packet_dt = 1.0 / args.rate;
+    let mut next_points = 0.0f64;
+    let mut next_imu = 0.0f64;
+    let mut buf = [0u8; 2048];
+    let mut sent = 0u64;
+    let mut last_report = 0.0;
+
+    loop {
+        // Commands from the host.
+        match socket.recv_from(&mut buf) {
+            Ok((n, from)) => {
+                if let Some((ptype, cmd, value)) = parse_command(&buf[..n]) {
+                    if ptype == packet_type::USER_COMMAND {
+                        let now = start.elapsed().as_secs_f64();
+                        match (cmd, value) {
+                            (2, 0) => {
+                                eprintln!("l2sim: start rotation");
+                                motor_since.get_or_insert(now);
+                            }
+                            (2, _) => {
+                                eprintln!("l2sim: standby");
+                                motor_since = None;
+                            }
+                            (3, _) => {
+                                socket.send_to(&lidar.version_packet(), from)?;
+                            }
+                            _ => {}
+                        }
+                        socket.send_to(&FakeLidar::ack_packet(cmd, value), from)?;
+                    }
+                }
+            }
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+            Err(e) => eprintln!("l2sim: receive error: {e}"),
+        }
+
+        let now = start.elapsed().as_secs_f64();
+        let Some(since) = motor_since else {
+            next_points = now;
+            next_imu = now;
+            continue;
+        };
+        let (handheld, still) = (args.handheld, args.still);
+        let pose =
+            move |t: f64| if handheld { handheld_pose(t - since, still) } else { handheld_pose(0.0, f64::INFINITY) };
+
+        while next_imu <= now {
+            let pkt = lidar.imu_packet(next_imu, pose);
+            let _ = socket.send_to(&pkt, args.host);
+            next_imu += 1.0 / 250.0;
+        }
+        while next_points <= now {
+            let pkt = lidar.point_packet(next_points, packet_dt, pose);
+            let _ = socket.send_to(&pkt, args.host);
+            next_points += packet_dt;
+            sent += 1;
+        }
+        if now - last_report >= 5.0 {
+            eprintln!("l2sim: {sent} point packets sent");
+            last_report = now;
+        }
+    }
+}
+
+/// (packet type, command type, value) of a framed user command.
+fn parse_command(b: &[u8]) -> Option<(u32, u32, u32)> {
+    if b.len() < HEADER_SIZE + 8 || b[..4] != HEADER_MAGIC {
+        return None;
+    }
+    let u = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+    Some((u(4), u(HEADER_SIZE), u(HEADER_SIZE + 4)))
+}
