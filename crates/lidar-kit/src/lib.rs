@@ -19,6 +19,7 @@ pub mod framer;
 pub mod odometry;
 pub mod ply;
 pub mod protocol;
+pub mod recording;
 pub mod sim;
 
 pub use capture::{CaptureBuffer, CaptureStats};

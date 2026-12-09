@@ -136,6 +136,8 @@ impl App {
             Command::OpenPly { path } => self.session.open_ply(path),
             Command::ExportPly { path } => self.session.export_ply(path),
             Command::ExportTrajectory { path } => self.session.export_trajectory(path),
+            Command::StartRecording { path } => self.session.start_recording(path),
+            Command::StopRecording => self.session.stop_recording(),
             Command::Raise => {
                 if let Some(w) = &self.window {
                     w.set_minimized(false);

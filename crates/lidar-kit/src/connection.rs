@@ -43,8 +43,8 @@ pub enum ConnectionError {
 
 /// Called on the receive thread for every validated packet.
 pub type PacketHandler = Arc<dyn Fn(LidarPacket) + Send + Sync>;
-/// Called on the receive thread for every datagram (byte count), handy for diagnostics.
-pub type DatagramHandler = Arc<dyn Fn(usize) + Send + Sync>;
+/// Called on the receive thread with every raw datagram (for statistics and recording).
+pub type DatagramHandler = Arc<dyn Fn(&[u8]) + Send + Sync>;
 
 /// UDP link to an L2 in Ethernet mode. Packets are delivered on a private background
 /// thread through the handler passed to [`start`](Self::start).
@@ -166,7 +166,7 @@ fn receive_loop(
             _ => continue, // timeout or transient error
         };
         if let Some(cb) = &on_datagram {
-            cb(n);
+            cb(&buffer[..n]);
         }
         // UDP preserves datagram boundaries; a packet never spans datagrams, so a fresh
         // framer state per datagram keeps one bad datagram from affecting the next.

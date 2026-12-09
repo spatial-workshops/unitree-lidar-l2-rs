@@ -5,7 +5,7 @@
 //! at lidar IP 127.0.0.1 to use it.
 
 use lidar_kit::protocol::{packet_type, HEADER_MAGIC, HEADER_SIZE};
-use lidar_kit::sim::{handheld_pose, FakeLidar};
+use lidar_kit::sim::{walking_pose, FakeLidar, SimNoise};
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
@@ -15,13 +15,16 @@ struct Args {
     handheld: bool,
     still: f64,
     rate: f64,
+    replay: Option<std::path::PathBuf>,
+    looped: bool,
 }
 
 fn usage() -> ! {
     eprintln!(
         "usage: l2sim [--listen 127.0.0.1:6101] [--host 127.0.0.1:6201] [--handheld] [--still SECONDS] [--rate PACKETS_PER_SEC]\n\
          \n\
-         --handheld   move the virtual sensor along a slow loop (after --still seconds, default 3)\n\
+         --handheld   walk the virtual sensor around the room (after --still seconds, default 3)\n\
+         --replay F   stream a raw recording (.l2raw) instead of simulating; --loop repeats it\n\
          --rate       point packets per second (default 216, like the real L2)"
     );
     std::process::exit(2)
@@ -34,6 +37,8 @@ fn parse_args() -> Args {
         handheld: false,
         still: 3.0,
         rate: 216.0,
+        replay: None,
+        looped: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -44,6 +49,8 @@ fn parse_args() -> Args {
             "--handheld" => a.handheld = true,
             "--still" => a.still = val().parse().unwrap_or_else(|_| usage()),
             "--rate" => a.rate = val().parse().unwrap_or_else(|_| usage()),
+            "--replay" => a.replay = Some(val().into()),
+            "--loop" => a.looped = true,
             _ => usage(),
         }
     }
@@ -54,6 +61,9 @@ fn main() -> std::io::Result<()> {
     let args = parse_args();
     let socket = UdpSocket::bind(args.listen)?;
     socket.set_read_timeout(Some(Duration::from_millis(1)))?;
+    if let Some(path) = &args.replay {
+        return replay(&socket, &args, path);
+    }
     eprintln!(
         "l2sim: listening on {}, streaming to {} ({} mode)",
         args.listen,
@@ -63,6 +73,8 @@ fn main() -> std::io::Result<()> {
 
     let mut lidar = FakeLidar::new(0x5EED);
     lidar.clock_offset = 1_000.0;
+    // L2-like range noise and a realistic IMU (noise, biases, off-centre mounting).
+    lidar.noise = SimNoise::default();
     let start = Instant::now();
     let mut motor_since: Option<f64> = Some(0.0); // the real L2 spins on power-up
     let packet_dt = 1.0 / args.rate;
@@ -109,7 +121,7 @@ fn main() -> std::io::Result<()> {
         };
         let (handheld, still) = (args.handheld, args.still);
         let pose =
-            move |t: f64| if handheld { handheld_pose(t - since, still) } else { handheld_pose(0.0, f64::INFINITY) };
+            move |t: f64| if handheld { walking_pose(t - since, still) } else { walking_pose(0.0, f64::INFINITY) };
 
         while next_imu <= now {
             let pkt = lidar.imu_packet(next_imu, pose);
@@ -125,6 +137,36 @@ fn main() -> std::io::Result<()> {
         if now - last_report >= 5.0 {
             eprintln!("l2sim: {sent} point packets sent");
             last_report = now;
+        }
+    }
+}
+
+/// Streams a recording at its original pace, acknowledging commands.
+fn replay(socket: &UdpSocket, args: &Args, path: &std::path::Path) -> std::io::Result<()> {
+    let records = lidar_kit::recording::read_recording(path)?;
+    let duration = records.last().map_or(0.0, |r| r.0);
+    eprintln!("l2sim: replaying {} ({} datagrams, {duration:.0} s) to {}", path.display(), records.len(), args.host);
+    let mut buf = [0u8; 2048];
+    loop {
+        let start = Instant::now();
+        for (t, data) in &records {
+            // Answer commands while waiting for the next datagram's time.
+            loop {
+                let wait = *t - start.elapsed().as_secs_f64();
+                if wait <= 0.0 {
+                    break;
+                }
+                if let Ok((n, from)) = socket.recv_from(&mut buf) {
+                    if let Some((packet_type::USER_COMMAND, cmd, value)) = parse_command(&buf[..n]) {
+                        socket.send_to(&FakeLidar::ack_packet(cmd, value), from)?;
+                    }
+                }
+            }
+            let _ = socket.send_to(data, args.host);
+        }
+        if !args.looped {
+            eprintln!("l2sim: replay finished");
+            return Ok(());
         }
     }
 }

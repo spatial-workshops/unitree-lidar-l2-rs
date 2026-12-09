@@ -118,6 +118,11 @@ pub enum Command {
     ExportTrajectory {
         path: PathBuf,
     },
+    /// Record every raw datagram from the lidar to an `.l2raw` file until `stop_recording`.
+    StartRecording {
+        path: PathBuf,
+    },
+    StopRecording,
     /// Bring the 3D window to the front.
     Raise,
     Quit,
@@ -173,6 +178,9 @@ pub struct HandheldInfo {
     pub last_iterations: usize,
     pub last_rmse: f32,
     pub imu_in_sync: bool,
+    /// The scanner was moving when tracking started.
+    #[serde(default)]
+    pub started_moving: bool,
 }
 
 /// The last finished scan (or loaded file).
@@ -187,6 +195,14 @@ pub struct ScanInfo {
     pub frames_degraded: usize,
     /// Suggested file name stem, e.g. `L2-20250101-120000`.
     pub file_stem: String,
+}
+
+/// An `.l2raw` recording in progress.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct RecordingInfo {
+    pub file_name: String,
+    pub seconds: u32,
+    pub megabytes: f32,
 }
 
 /// Everything the sidebar shows, sent whenever it changes (at most ~10 times a second).
@@ -213,6 +229,7 @@ pub struct EngineState {
     pub displayed_points: usize,
     /// A file is being read or written.
     pub busy: Option<String>,
+    pub recording: Option<RecordingInfo>,
 }
 
 /// Renderer → chrome.

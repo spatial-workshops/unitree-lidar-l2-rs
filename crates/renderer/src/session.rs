@@ -5,12 +5,15 @@
 
 use chrono::{DateTime, Local};
 use glam::Vec3;
-use l2_ipc::{ConnectionState, DeviceInfo, DisplaySource, EngineState, Event, HandheldInfo, ScanInfo, ScanMode};
+use l2_ipc::{
+    ConnectionState, DeviceInfo, DisplaySource, EngineState, Event, HandheldInfo, RecordingInfo, ScanInfo, ScanMode,
+};
 use lidar_kit::odometry::{HandheldConfig, HandheldMapper, HandheldPhase, HandheldStatus, MapperResult};
+use lidar_kit::recording::RawRecorder;
 use lidar_kit::{demo, ply, CaptureBuffer, ConnectionConfig, LidarPacket, LidarPoint, LidarUdpConnection, PointCloud};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 /// What the renderer should show next.
@@ -73,6 +76,9 @@ pub struct Session {
 
     jobs: Vec<(String, Receiver<JobResult>)>,
     last_sent: Option<EngineState>,
+    /// Raw datagram recording (written on the receive thread).
+    recorder: Arc<Mutex<Option<RawRecorder>>>,
+    recording_name: String,
 }
 
 const MAX_RANGE_DEFAULT: f32 = 30.0;
@@ -119,6 +125,8 @@ impl Session {
             last_color_range_at: None,
             jobs: Vec::new(),
             last_sent: None,
+            recorder: Arc::new(Mutex::new(None)),
+            recording_name: String::new(),
         }
     }
 
@@ -167,9 +175,15 @@ impl Session {
             ConnectionConfig { lidar_ip: lidar_ip.trim().to_string(), lidar_port, local_port, ..Default::default() };
         let conn = LidarUdpConnection::new(config);
         let (c1, c2) = (self.capture.clone(), self.capture.clone());
+        let recorder = self.recorder.clone();
         let started = conn.start(
             Arc::new(move |packet: LidarPacket| c1.ingest(&packet)),
-            Some(Arc::new(move |bytes| c2.note_datagram(bytes))),
+            Some(Arc::new(move |bytes: &[u8]| {
+                c2.note_datagram(bytes.len());
+                if let Some(r) = recorder.lock().unwrap().as_mut() {
+                    let _ = r.write(bytes);
+                }
+            })),
         );
         if let Err(e) = started {
             self.connection_state = ConnectionState::Failed;
@@ -197,6 +211,7 @@ impl Session {
         if self.scanning {
             self.finish_scan();
         }
+        self.stop_recording();
         if let Some(conn) = self.connection.take() {
             conn.stop();
         }
@@ -389,6 +404,36 @@ impl Session {
         }
     }
 
+    // --- Raw recording ---
+
+    pub fn start_recording(&mut self, path: PathBuf) {
+        self.stop_recording();
+        match RawRecorder::create(&path) {
+            Ok(r) => {
+                *self.recorder.lock().unwrap() = Some(r);
+                self.recording_name = file_name(&path);
+            }
+            Err(e) => self.error("Could not start recording", format!("{}: {e}", path.display())),
+        }
+    }
+
+    pub fn stop_recording(&mut self) {
+        let Some(r) = self.recorder.lock().unwrap().take() else { return };
+        let (seconds, megabytes) = (r.elapsed(), r.bytes() as f64 / 1e6);
+        match r.finish() {
+            Ok(()) => self.notice(format!("Saved {} ({:.0} s, {:.0} MB)", self.recording_name, seconds, megabytes)),
+            Err(e) => self.error("Could not save recording", e.to_string()),
+        }
+    }
+
+    fn recording_info(&self) -> Option<RecordingInfo> {
+        self.recorder.lock().unwrap().as_ref().map(|r| RecordingInfo {
+            file_name: self.recording_name.clone(),
+            seconds: r.elapsed() as u32,
+            megabytes: (r.bytes() as f64 / 1e6 * 10.0).round() as f32 / 10.0,
+        })
+    }
+
     fn poll_jobs(&mut self) {
         let mut i = 0;
         while i < self.jobs.len() {
@@ -563,6 +608,7 @@ impl Session {
             last_iterations: s.last_iterations,
             last_rmse: s.last_rmse,
             imu_in_sync: s.imu_in_sync,
+            started_moving: s.started_moving,
         });
         let scan = self.scan.as_ref().map(|scan| {
             let has_trajectory = !self.scan_trajectory.is_empty();
@@ -593,6 +639,7 @@ impl Session {
             title: self.title(),
             displayed_points: self.displayed_points,
             busy: self.jobs.first().map(|(label, _)| label.clone()),
+            recording: self.recording_info(),
         }
     }
 

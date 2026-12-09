@@ -166,6 +166,44 @@ impl VoxelMap {
         (best < f32::MAX).then_some((best_point, best))
     }
 
+    /// Up to `K` nearest stored points to `q` (closest first) among the 27 surrounding
+    /// voxels, ignoring points farther than `sqrt(max_dist2)`. Returns the count found.
+    #[inline]
+    pub fn knn<const K: usize>(&self, q: Vec3, max_dist2: f32, out: &mut [Vec3; K]) -> usize {
+        let c = self.coords(q);
+        let mut dist = [f32::MAX; K];
+        let mut n = 0usize;
+        for dz in -1..=1 {
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let v = self.find(Self::key(c + IVec3::new(dx, dy, dz)));
+                    if v < 0 {
+                        continue;
+                    }
+                    let v = v as usize;
+                    let base = v * self.max_points_per_voxel;
+                    for &p in &self.points[base..base + self.counts[v] as usize] {
+                        let d = p.distance_squared(q);
+                        if d > max_dist2 || (n == K && d >= dist[K - 1]) {
+                            continue;
+                        }
+                        // Insertion into the sorted list.
+                        let mut i = n.min(K - 1);
+                        while i > 0 && dist[i - 1] > d {
+                            dist[i] = dist[i - 1];
+                            out[i] = out[i - 1];
+                            i -= 1;
+                        }
+                        dist[i] = d;
+                        out[i] = p;
+                        n = (n + 1).min(K);
+                    }
+                }
+            }
+        }
+        n
+    }
+
     /// Keeps only voxels within `radius` of `center` (bounds memory on long walks).
     pub fn remove_far(&mut self, center: Vec3, radius: f32) {
         let mut kept = VoxelMap::with_capacity(self.voxel_size, self.max_points_per_voxel, self.keys.len() / 2);
@@ -192,6 +230,29 @@ impl VoxelMap {
         }
         out
     }
+}
+
+/// Replaces the points in each voxel by their centroid (averages out range noise).
+pub fn voxel_centroids(pts: &[Vec3], voxel_size: f32) -> Vec<Vec3> {
+    let mut cells: rustc_hash::FxHashMap<IVec3, (Vec3, u32)> = rustc_hash::FxHashMap::default();
+    cells.reserve(pts.len() / 4);
+    let mut order = Vec::new();
+    for &p in pts {
+        let key = (p / voxel_size).floor().as_ivec3();
+        let e = cells.entry(key).or_insert_with(|| {
+            order.push(key);
+            (Vec3::ZERO, 0)
+        });
+        e.0 += p;
+        e.1 += 1;
+    }
+    order
+        .iter()
+        .map(|k| {
+            let (s, n) = cells[k];
+            s / n as f32
+        })
+        .collect()
 }
 
 /// Keeps one point per voxel (the first one seen) — a cheap, order-preserving downsample.

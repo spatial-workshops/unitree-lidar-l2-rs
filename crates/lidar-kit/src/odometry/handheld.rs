@@ -1,25 +1,16 @@
-//! Lidar-inertial odometry for handheld scanning.
+//! Odometry for handheld scanning.
 //!
-//! Pipeline, per ~0.1 s frame of points:
-//! 1. **Initialise** (sensor held still for `init_duration`): estimate the gyro bias and the
-//!    gravity direction from the IMU, so the map comes out level (+Z up).
-//! 2. **Predict** the new pose: rotation from the integrated gyro, translation from a
-//!    constant-velocity model.
-//! 3. **Deskew**: the lidar keeps moving while a frame is collected, so every point is moved
-//!    into the sensor frame at the end of the frame using the gyro rotation at its own
-//!    timestamp (plus the predicted velocity).
-//! 4. **Register** the deskewed frame against the local voxel map with robust ICP to fix the
-//!    remaining drift (the IMU alone cannot give position).
-//! 5. **Integrate** the frame into the map and the output cloud.
+//! With the IMU (the default) this runs [`LioOdometry`]: a tightly coupled lidar-inertial
+//! iterated Kalman filter with point-to-plane matching (FAST-LIO2 / Point-LIO style). With
+//! the IMU turned off it falls back to lidar-only ICP ([`IcpOdometry`]).
 //!
 //! Not thread-safe: feed and process it from one thread (see [`super::HandheldMapper`]).
 
-use super::gyro::GyroIntegrator;
-use super::icp;
-use super::pose::{quat_angle, rotation_between, ImuSample, Pose, TimedPoint};
-use super::voxel_map::{voxel_downsample, VoxelMap};
+use super::icp_odometry::IcpOdometry;
+use super::lio::LioOdometry;
+use super::pose::{ImuSample, Pose, TimedPoint};
 use crate::cloud::LidarPoint;
-use glam::{Mat3, Quat, Vec3};
+use glam::Vec3;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HandheldConfig {
@@ -43,6 +34,11 @@ pub struct HandheldConfig {
     pub use_imu: bool,
     /// Deskew points within each frame.
     pub deskew: bool,
+    /// Position of the lidar origin in the IMU frame (m). The L2's axes coincide; this is
+    /// the offset Unitree publishes for it.
+    pub lidar_in_imu: Vec3,
+    /// Added to IMU timestamps to line them up with the point timestamps (s).
+    pub imu_time_offset: f64,
 }
 
 impl Default for HandheldConfig {
@@ -59,6 +55,8 @@ impl Default for HandheldConfig {
             max_output_points: 40_000_000,
             use_imu: true,
             deskew: true,
+            lidar_in_imu: Vec3::new(0.007698, 0.014655, -0.00667),
+            imu_time_offset: 0.0,
         }
     }
 }
@@ -82,6 +80,8 @@ pub struct HandheldStatus {
     /// False if IMU timestamps do not overlap the point timestamps.
     pub imu_in_sync: bool,
     pub gyro_bias: Vec3,
+    /// The sensor was moving while the filter initialized (it should be held still).
+    pub started_moving: bool,
     pub distance_travelled: f32,
     pub map_voxels: usize,
     pub output_points: usize,
@@ -97,6 +97,7 @@ impl Default for HandheldStatus {
             last_correspondences: 0,
             last_iterations: 0,
             last_rmse: 0.0,
+            started_moving: false,
             imu_samples: 0,
             imu_in_sync: true,
             gyro_bias: Vec3::ZERO,
@@ -108,323 +109,79 @@ impl Default for HandheldStatus {
     }
 }
 
-pub struct HandheldOdometry {
-    config: HandheldConfig,
-    status: HandheldStatus,
-    /// Registered, deskewed points in the world frame (gravity aligned, origin = start pose).
-    output: Vec<LidarPoint>,
-    /// Sensor positions, one per frame.
-    trajectory: Vec<Vec3>,
-    poses: Vec<(f64, Pose)>,
+/// Handheld odometry: lidar-inertial when `use_imu` is set, lidar-only otherwise.
+pub enum HandheldOdometry {
+    Lio(Box<LioOdometry>),
+    Icp(Box<IcpOdometry>),
+}
 
-    pending: Vec<TimedPoint>,
-    init_imu: Vec<ImuSample>,
-    gyro: GyroIntegrator,
-    map: VoxelMap,
-    last_frame_end: f64,
-    velocity: Vec3,
-    sigma: f32,
-    sigma_samples: usize,
+macro_rules! delegate {
+    ($self:ident, $o:ident => $e:expr) => {
+        match $self {
+            HandheldOdometry::Lio($o) => $e,
+            HandheldOdometry::Icp($o) => $e,
+        }
+    };
 }
 
 impl HandheldOdometry {
     pub fn new(config: HandheldConfig) -> Self {
-        let map = VoxelMap::new(config.map_voxel_size, config.max_points_per_voxel);
-        let sigma = config.initial_threshold / 3.0;
-        Self {
-            config,
-            status: HandheldStatus::default(),
-            output: Vec::new(),
-            trajectory: Vec::new(),
-            poses: Vec::new(),
-            pending: Vec::new(),
-            init_imu: Vec::new(),
-            gyro: GyroIntegrator::default(),
-            map,
-            last_frame_end: 0.0,
-            velocity: Vec3::ZERO,
-            sigma,
-            sigma_samples: 0,
+        if config.use_imu {
+            HandheldOdometry::Lio(Box::new(LioOdometry::new(config)))
+        } else {
+            HandheldOdometry::Icp(Box::new(IcpOdometry::new(config)))
         }
     }
 
     pub fn config(&self) -> &HandheldConfig {
-        &self.config
+        delegate!(self, o => o.config())
     }
     pub fn status(&self) -> &HandheldStatus {
-        &self.status
+        delegate!(self, o => o.status())
     }
+    /// Registered points in the world frame (gravity aligned, origin = start position).
     pub fn output(&self) -> &[LidarPoint] {
-        &self.output
+        delegate!(self, o => o.output())
     }
+    /// Lidar positions, one per frame.
     pub fn trajectory(&self) -> &[Vec3] {
-        &self.trajectory
+        delegate!(self, o => o.trajectory())
     }
+    /// Lidar poses (lidar → world) with their timestamps, one per frame.
     pub fn poses(&self) -> &[(f64, Pose)] {
-        &self.poses
+        delegate!(self, o => o.poses())
     }
-
-    /// Hands over the output cloud and trajectory.
     pub fn into_parts(self) -> (Vec<LidarPoint>, Vec<Vec3>, HandheldStatus) {
-        (self.output, self.trajectory, self.status)
+        delegate!(self, o => o.into_parts())
     }
-
-    // --- Input ---
-
+    pub fn map_points(&self) -> Vec<Vec3> {
+        delegate!(self, o => o.map_points())
+    }
     pub fn add_points(&mut self, points: &[TimedPoint]) {
-        let lo = self.config.min_range * self.config.min_range;
-        let hi = self.config.max_range * self.config.max_range;
-        self.pending.extend(points.iter().filter(|tp| {
-            let p = tp.point;
-            let d2 = p.x * p.x + p.y * p.y + p.z * p.z;
-            d2 >= lo && d2 <= hi
-        }));
+        delegate!(self, o => o.add_points(points))
     }
-
     pub fn add_imu(&mut self, imu: &ImuSample) {
-        self.status.imu_samples += 1;
-        if self.status.phase == HandheldPhase::Initializing {
-            self.init_imu.push(*imu);
-        } else {
-            self.gyro.add(imu);
-        }
+        delegate!(self, o => o.add_imu(imu))
     }
-
-    // --- Processing ---
-
     /// Processes every complete frame available. Returns the number of frames processed.
     pub fn process(&mut self) -> usize {
-        let mut processed = 0;
-        if self.status.phase == HandheldPhase::Initializing {
-            if !self.initialize() {
-                return 0;
-            }
-            processed += 1;
-        }
-        while let Some(frame_end) = self.next_frame_end() {
-            self.process_frame(frame_end);
-            processed += 1;
-        }
-        processed
+        self.fall_back_if_no_imu();
+        delegate!(self, o => o.process())
     }
-
     /// Processes whatever is left (end of scan).
     pub fn flush(&mut self) {
-        self.process();
-        if self.status.phase == HandheldPhase::Tracking {
-            if let Some(last) = self.pending.last() {
-                if last.time > self.last_frame_end {
-                    let t = last.time;
-                    self.process_frame(t);
-                }
-            }
-        }
+        self.fall_back_if_no_imu();
+        delegate!(self, o => o.flush())
     }
 
-    // --- Initialisation ---
-
-    fn initialize(&mut self) -> bool {
-        self.pending.sort_by(|a, b| a.time.total_cmp(&b.time));
-        let (Some(first), Some(last)) = (self.pending.first().copied(), self.pending.last().copied()) else {
-            return false;
-        };
-        if last.time - first.time < self.config.init_duration {
-            return false;
-        }
-
-        let mut gravity_body = Vec3::Z;
-        if self.config.use_imu && !self.init_imu.is_empty() {
-            // Only samples inside the hold-still window (if the clocks agree).
-            let window: Vec<ImuSample> =
-                self.init_imu.iter().filter(|s| s.time >= first.time - 0.1 && s.time <= last.time).copied().collect();
-            let still: &[ImuSample] = if window.len() >= 10 { &window } else { &self.init_imu };
-            let (mut g_sum, mut a_sum) = (Vec3::ZERO, Vec3::ZERO);
-            for s in still {
-                g_sum += s.gyro;
-                a_sum += s.accel;
-            }
-            let n = still.len() as f32;
-            self.gyro.bias = g_sum / n;
-            if a_sum.length() > 0.0 {
-                gravity_body = (a_sum / n).normalize();
-            }
-            let mut sorted = std::mem::take(&mut self.init_imu);
-            sorted.sort_by(|a, b| a.time.total_cmp(&b.time));
-            for s in &sorted {
-                self.gyro.add(s);
-            }
-            self.status.gyro_bias = self.gyro.bias;
-        }
-        self.init_imu.clear();
-
-        // Rotate the body so measured "up" (specific force) becomes world +Z.
-        let start = Pose::new(rotation_between(gravity_body, Vec3::Z), Vec3::ZERO);
-        let frame = std::mem::take(&mut self.pending);
-        self.last_frame_end = last.time;
-        // The sensor was still, so no deskewing is needed for the first frame.
-        let pts: Vec<(LidarPoint, Vec3)> = frame.iter().map(|tp| (tp.point, tp.point.position())).collect();
-        self.integrate(&pts, start, last.time, true);
-        self.status.phase = HandheldPhase::Tracking;
-        self.check_imu_sync(last.time);
-        true
-    }
-
-    fn check_imu_sync(&mut self, t: f64) {
-        match (self.config.use_imu, self.gyro.earliest_time(), self.gyro.latest_time()) {
-            (true, Some(lo), Some(hi)) => self.status.imu_in_sync = t >= lo - 0.5 && t <= hi + 0.5,
-            _ => self.status.imu_in_sync = false,
-        }
-    }
-
-    // --- Tracking ---
-
-    fn next_frame_end(&self) -> Option<f64> {
-        if self.status.phase != HandheldPhase::Tracking {
-            return None;
-        }
-        let latest = self.pending.last()?.time;
-        let candidate = self.last_frame_end + self.config.frame_duration;
-        if latest <= candidate {
-            return None;
-        }
-        // Wait for the gyro to catch up (it arrives interleaved with point packets), unless
-        // the IMU is missing or on another clock.
-        if self.config.use_imu && self.status.imu_in_sync {
-            if let Some(imu_latest) = self.gyro.latest_time() {
-                if imu_latest < candidate && latest - candidate < 0.3 {
-                    return None;
-                }
+    /// If no IMU data turned up during the hold-still phase, switch to lidar-only tracking.
+    fn fall_back_if_no_imu(&mut self) {
+        if let HandheldOdometry::Lio(lio) = self {
+            if lio.status().phase == HandheldPhase::Initializing && lio.wants_fallback() {
+                let mut icp = IcpOdometry::new(HandheldConfig { use_imu: false, ..lio.config().clone() });
+                icp.add_points(&lio.take_pending());
+                *self = HandheldOdometry::Icp(Box::new(icp));
             }
         }
-        // If we fell behind, take a bigger bite (deskewing copes with longer frames).
-        let backlog = latest - candidate;
-        Some(if backlog > 0.5 { self.last_frame_end + backlog.min(0.3) } else { candidate })
-    }
-
-    fn process_frame(&mut self, frame_end: f64) {
-        // Split off the frame's points (pending is in arrival order, which is time order).
-        let split = self.pending.iter().position(|p| p.time > frame_end).unwrap_or(self.pending.len());
-        let cutoff = self.last_frame_end - 0.05;
-        let frame: Vec<TimedPoint> = self.pending.drain(..split).filter(|p| p.time > cutoff).collect();
-        let frame_start = self.last_frame_end;
-        let dt = (frame_end - frame_start) as f32;
-        self.last_frame_end = frame_end;
-        if frame.is_empty() {
-            return;
-        }
-
-        self.check_imu_sync(frame_end);
-        let use_gyro = self.config.use_imu && self.status.imu_in_sync;
-
-        // 1. Predict.
-        let previous = self.poses.last().expect("initialised").1;
-        let delta_r = if let Some(r) = use_gyro.then(|| self.gyro.relative_rotation(frame_end, frame_start)).flatten() {
-            r
-        } else if self.poses.len() >= 2 {
-            // Constant angular velocity from the last two poses.
-            let (ta, a) = self.poses[self.poses.len() - 2];
-            let (tb, b) = self.poses[self.poses.len() - 1];
-            let rel = (a.rotation.inverse() * b.rotation).normalize();
-            let ratio = ((frame_end - frame_start) / (tb - ta).max(1e-3)) as f32;
-            Quat::IDENTITY.slerp(rel, ratio.min(3.0))
-        } else {
-            Quat::IDENTITY
-        };
-        let predicted = Pose::new((previous.rotation * delta_r).normalize(), previous.translation + self.velocity * dt);
-
-        // 2. Deskew into the sensor frame at `frame_end`.
-        let velocity_body = predicted.rotation.inverse() * self.velocity;
-        let inverse_delta = delta_r.inverse();
-        let mut deskewed: Vec<(LidarPoint, Vec3)> = Vec::with_capacity(frame.len());
-        // Rotation lookups are cached per ~2 ms bucket; the gyro is far smoother than that.
-        let mut cache_time = f64::NEG_INFINITY;
-        let mut cache_rotation = Quat::IDENTITY;
-        for tp in &frame {
-            let p = tp.point.position();
-            if !self.config.deskew {
-                deskewed.push((tp.point, p));
-                continue;
-            }
-            if (tp.time - cache_time).abs() > 0.002 {
-                cache_time = tp.time;
-                cache_rotation = match use_gyro.then(|| self.gyro.relative_rotation(tp.time, frame_end)).flatten() {
-                    Some(r) => r,
-                    None => {
-                        let u = ((tp.time - frame_start) / (frame_end - frame_start).max(1e-6)) as f32;
-                        inverse_delta.slerp(Quat::IDENTITY, u.clamp(0.0, 1.0))
-                    }
-                };
-            }
-            let back = (frame_end - tp.time) as f32;
-            deskewed.push((tp.point, cache_rotation * p - velocity_body * back));
-        }
-
-        // 3. Register.
-        let body: Vec<Vec3> = deskewed.iter().map(|d| d.1).collect();
-        let source = voxel_downsample(&body, self.config.source_voxel_size);
-        let threshold = (3.0 * self.sigma).clamp(0.1, 2.0);
-        let result = icp::register(&source, &self.map, predicted, threshold, self.sigma / 3.0, 30, 1e-4);
-        self.status.last_correspondences = result.correspondences;
-        self.status.last_iterations = result.iterations;
-        self.status.last_rmse = result.rmse;
-
-        let ok = result.correspondences >= 30.max(source.len() / 10);
-        let pose = if ok { result.pose } else { predicted };
-        if !ok {
-            self.status.frames_degraded += 1;
-        }
-
-        // 4. Adapt the correspondence threshold from how far the prediction was off.
-        let correction = predicted.inverse() * pose;
-        let model_error = correction.translation.length()
-            + 2.0 * self.config.max_range * (quat_angle(correction.rotation) / 2.0).sin();
-        if ok && ((pose.translation - previous.translation).length() > 0.02 || quat_angle(delta_r) > 0.005) {
-            self.sigma_samples += 1;
-            let e2 = model_error * model_error;
-            let s2 = self.sigma * self.sigma + (e2 - self.sigma * self.sigma) / self.sigma_samples.min(50) as f32;
-            self.sigma = s2.sqrt().max(0.05);
-        }
-
-        // 5. Velocity and map update.
-        if dt > 0.0 {
-            let new_velocity = (pose.translation - previous.translation) / dt;
-            self.velocity = if ok { new_velocity } else { self.velocity * 0.5 };
-        }
-        self.status.distance_travelled += (pose.translation - previous.translation).length();
-        self.integrate(&deskewed, pose, frame_end, ok);
-        self.status.frames_processed += 1;
-
-        if self.map.voxel_count() > 600_000 {
-            self.map.remove_far(pose.translation, self.config.max_range * 1.5);
-        }
-    }
-
-    fn integrate(&mut self, points: &[(LidarPoint, Vec3)], pose: Pose, time: f64, add_to_map: bool) {
-        let r = Mat3::from_quat(pose.rotation);
-        let t = pose.translation;
-        let room = self.config.max_output_points.saturating_sub(self.output.len());
-        self.output.reserve(room.min(points.len()));
-        let mut world = Vec::with_capacity(points.len());
-        for (i, (src, body)) in points.iter().enumerate() {
-            let w = r * *body + t;
-            world.push(w);
-            if i < room {
-                self.output.push(LidarPoint::new(w.x, w.y, w.z, src.intensity));
-            }
-        }
-        if add_to_map {
-            let thinned = voxel_downsample(&world, self.config.map_voxel_size * 0.5);
-            self.map.add(thinned);
-        }
-        self.poses.push((time, pose));
-        self.trajectory.push(t);
-        self.status.pose = pose;
-        self.status.map_voxels = self.map.voxel_count();
-        self.status.output_points = self.output.len();
-    }
-
-    /// Registration-map points (downsampled), handy for a lightweight preview.
-    pub fn map_points(&self) -> Vec<Vec3> {
-        self.map.all_points()
     }
 }

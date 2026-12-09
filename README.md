@@ -13,8 +13,10 @@ the original:
 - connects to the L2 over Ethernet (UDP), with no ROS and no Unitree C++ SDK needed
 - shows a live preview of the incoming points
 - runs a timed **static scan** (5–60 s) while the lidar stays still
-- runs a **handheld scan** with motion correction: gyro integration, per-point deskew and
-  KISS-ICP style scan matching build one level, consistent cloud while you walk (see §4)
+- runs a **handheld scan** with motion correction: a lidar-inertial Kalman filter (in the
+  style of Unitree's Point-LIO / FAST-LIO2) fuses the gyro, the accelerometer and
+  point-to-plane scan matching, with per-point deskew, to build one level, sharp cloud while you
+  walk (see §4)
 - shows the cloud in an orbitable 3D view with **Turbo rainbow colour** by height, distance or
   intensity, with level of detail so clouds of tens of millions of points stay interactive
 - exports scans to binary **PLY** (CloudCompare, MeshLab, Open3D and Blender can open it) and
@@ -22,6 +24,8 @@ the original:
 - includes `l2probe`, a command-line tool for testing the connection without the GUI
 - **new:** includes `l2sim`, a simulated L2 that streams realistic packets over UDP, so you can
   try the whole app, including handheld scanning, without the hardware
+- **new:** records the lidar's raw packets (`.l2raw`) so a session can be replayed through
+  `l2sim` or reprocessed offline with `l2replay`
 
 ![A handheld scan of l2sim's virtual room, seen from below, with the sensor path in yellow](docs/screenshot.png)
 
@@ -132,7 +136,7 @@ scripts/run.sh
 | `scripts/build.sh [release\|debug]` | `cargo build` of every binary. On macOS it also assembles and ad‑hoc signs `build/L2Viewer.app`; on Linux it copies the binaries to `build/` |
 | `scripts/run.sh [--no-build] [--sim [--handheld]]` | Builds, then runs the viewer in the foreground (logs appear in the terminal). `--sim` also starts the fake lidar |
 | `scripts/probe.sh [args]` | Command-line connection test (`--help` for options) |
-| `scripts/sim.sh [--handheld]` | Runs the fake lidar on 127.0.0.1 |
+| `scripts/sim.sh [--handheld \| --replay FILE.l2raw [--loop]]` | Runs the fake lidar on 127.0.0.1, optionally replaying a recording |
 | `scripts/test.sh` | Runs all tests in release mode (the odometry simulations are slow in debug) |
 | `scripts/clean.sh` | Deletes `target/` and `build/` |
 
@@ -157,7 +161,9 @@ scripts/run.sh --sim
 Then set **Lidar IP** to `127.0.0.1` in the sidebar and click **Connect**. The simulator
 ray-casts a furnished 8 × 6 × 3 m room at the L2's real packet rates and answers motor and
 version commands. With `scripts/run.sh --sim --handheld`, the virtual sensor stays still for 3 s
-and then moves along a slow loop, which is good for trying **Handheld** scans. **Files › Load
+and is then carried around the room at walking pace (with bobbing, looking around and hand
+tremor, plus realistic range, gyro and accelerometer noise and bias), which is good for trying
+**Handheld** scans. **Files › Load
 Demo Cloud** (no network at all) shows a static synthetic room.
 
 ---
@@ -215,28 +221,65 @@ Choose **Mode › Handheld** in the *Scan* section, pick a maximum duration and 
    is drawn in yellow. Click **Finish** when you're done.
 3. Export the finished cloud and path with **Export PLY…** and **Export Trajectory CSV…**.
 
-How it works (`crates/lidar-kit/src/odometry/`):
+How it works (`crates/lidar-kit/src/odometry/lio.rs`). The design follows Unitree's
+[point_lio_unilidar](https://github.com/unitreerobotics/point_lio_unilidar) and FAST-LIO2:
 
 | Step | What happens |
 |---|---|
-| Timestamps | Every point gets its own time (packet stamp + per-sample time step). IMU samples use the same lidar clock. |
-| Gyro integration | Angular rate minus the estimated bias is integrated into an orientation history (`gyro.rs`). |
-| Deskew | Points are collected in 0.1 s frames. Each point is rotated (and shifted by the predicted velocity) into the sensor pose at the end of its frame, which removes the smear from moving during the sweep. |
-| Prediction | The next pose comes from the gyro rotation plus a constant-velocity translation. |
-| Registration | Robust point-to-point ICP (Gauss-Newton on SE(3), Geman-McClure kernel, adaptive threshold, KISS-ICP style, parallelised with rayon) against a voxel map corrects the drift (`icp.rs`, `voxel_map.rs`). |
-| Mapping | Registered frames go into the voxel map (for tracking) and the full-resolution output cloud. A worker thread (`mapper.rs`) does this off the UI path and publishes previews. |
+| Timestamps | Every point gets its own time (packet stamp + per-sample time step, as in the Unitree SDK). IMU samples use the same lidar clock. |
+| Initialization | During the still second, the mean accelerometer reading gives gravity (the map's +Z) and the mean gyro reading gives the gyro bias. If the sensor was actually moving, the app says so and lets the filter settle before points are kept. |
+| IMU propagation | An iterated error-state Kalman filter carries orientation, position, velocity and both IMU biases. Each 250 Hz IMU sample propagates the state and its covariance. |
+| Deskew | Points are collected in 0.1 s frames. The IMU-propagated pose history moves every point to where the sensor was when that point was measured, which removes the smear from walking and turning during the sweep. |
+| Update | Each frame is thinned to 20 cm voxel centroids. Every centroid is matched to a plane fitted to its 5 nearest map points, and the point-to-plane distances correct the state over a few iterations (rayon-parallel). |
+| Extrinsics | The L2's IMU-to-lidar offset (7.7, 14.7, −6.7 mm) is built in, so rotation doesn't show up as a false translation. |
+| Mapping | Registered frames go into a voxel map (for matching) and the full-resolution output cloud. A worker thread (`mapper.rs`) does this off the UI path and publishes previews. |
 
-**Limits.** Translation comes only from scan matching, so tracking can slip in geometrically
-featureless places (long blank corridors, open fields) or when you turn very fast. The sidebar
-shows *frames not registered* when this happens. The accelerometer is used only for initial
-levelling. There is no loop closure, so expect a few centimetres of drift on long walks. Turning
-off *Use IMU* gives lidar-only tracking, which is useful as a comparison.
+Turning off *Use IMU* (or a lidar that sends no IMU data) switches to the previous lidar-only
+pipeline: gyro-free, KISS-ICP style point-to-point ICP (`icp_odometry.rs`).
+
+**How sharp?** In the simulated walk (`cargo run --release -p lidar-kit --example
+odometry_bench`) the filter's trajectory error is about 4 mm RMS. The walls come out about as
+thick as the simulated range noise allows (about 11 mm RMS across a wall). The old ICP pipeline
+gave 18 mm RMS and visibly fuzzier walls. With a real L2, the remaining fuzz is mostly the
+sensor's own range noise (Unitree quotes ±2 cm), which motion correction can't remove.
+
+**Limits.** Tracking can still slip in geometrically featureless places (long blank corridors,
+open fields), where the sidebar shows *frames not registered*. There is no loop closure, so
+expect slow drift on long walks.
+
+### Recording and reprocessing raw data
+
+**Files › Record Raw Data…** (while connected) saves every UDP datagram from the lidar to a
+`.l2raw` file, about 15 MB per minute, until you click **Stop Recording**. Start recording
+before you start a handheld scan, and hold still for a second at the start, as for a live scan.
+Then:
+
+```bash
+# reprocess offline: frame count, travelled distance and a wall-sharpness figure
+./target/release/l2replay scan.l2raw --ply scan.ply
+# compare the lidar-inertial filter with the lidar-only pipeline
+./target/release/l2replay scan.l2raw --compare
+# find the IMU-to-point time offset that gives the sharpest walls
+./target/release/l2replay scan.l2raw --sweep-imu-offset -10:10:2
+# replay it into the app, as if the lidar were connected (lidar IP 127.0.0.1)
+scripts/sim.sh --replay scan.l2raw
+```
+
+`l2replay --help` lists further options (`--tune key=value` for filter parameters, `--skip`,
+`--duration`, `--max-range`). The *surface thickness* it prints is the median and 90th
+percentile RMS distance of points to the best-fit plane, over flat 40 cm patches of the
+finished cloud. Lower is sharper.
 
 The tests check the pipeline end to end:
 - `crates/lidar-kit/tests/odometry.rs` ray-casts a room from a sensor waved along a known path
   with a biased gyro, and checks the recovered path and the map sharpness.
 - `crates/lidar-kit/tests/sim.rs` sends `l2sim`'s encoded packets through the framer, decoder
-  and odometry.
+  and odometry: a noisy simulated walk must keep walls under 16 mm thick (90th percentile),
+  a stream without IMU data must fall back to lidar-only tracking, and a start on the move must
+  be detected.
+- `crates/lidar-kit/examples/odometry_bench.rs` is the benchmark used to tune the filter. It
+  compares engines on the simulated walk (`ENGINES=icp,lio`), can turn individual noise sources
+  off (`NOISE=ideal`, …), and can dump the stream as a `.l2raw` file (`DUMP=walk.l2raw`).
 
 ---
 
@@ -307,8 +350,16 @@ crates/lidar-kit/             Device + data layer, no GUI dependencies (reusable
   src/ply.rs                  PLY export / import
   src/demo.rs                 Synthetic demo cloud
   src/sim.rs                  Simulated L2: ray-cast scene → real point/IMU/version/ACK packets
-  src/odometry/               Handheld motion correction: gyro integration, voxel map,
-                              ICP, HandheldOdometry (core), HandheldMapper (threaded)
+  src/recording.rs            .l2raw raw-packet recording format (writer and reader)
+  src/odometry/               Handheld motion correction:
+    lio.rs                    Lidar-inertial iterated error-state Kalman filter (default)
+    icp_odometry.rs           Lidar-only ICP pipeline (fallback without IMU)
+    handheld.rs               HandheldOdometry: picks an engine, shared config/status
+    mapper.rs                 HandheldMapper: runs the odometry on a worker thread
+    voxel_map.rs, icp.rs      Voxel map with k-nearest search; point-to-point ICP
+    linalg.rs, gyro.rs, pose.rs   Small fixed-size linear algebra, gyro integration, poses
+    quality.rs                Surface-thickness (wall sharpness) metric
+  examples/odometry_bench.rs  Simulated-walk benchmark for the odometry engines
   tests/                      Protocol, odometry and simulator tests
 crates/ipc/                   Command / Event types shared by the two processes
 crates/renderer/              l2-viewer-renderer: winit + wgpu window
@@ -323,7 +374,8 @@ crates/chrome/                l2-viewer: GPUI controls window
   src/renderer_process.rs     Spawns the renderer and reads its events
   src/prefs.rs                Settings saved between launches
 crates/l2probe/               Command-line connection tester
-crates/l2sim/                 Fake lidar for testing without hardware
+crates/l2sim/                 Fake lidar for testing without hardware (also replays .l2raw)
+  src/bin/l2replay.rs         Offline reprocessing of .l2raw recordings
 third_party/xattr/            Patched copy of xattr 0.2.3 (see below)
 resources/Info.plist          macOS app bundle Info.plist template
 scripts/                      build / run / probe / sim / test / clean
@@ -381,9 +433,8 @@ Beyond replacing the demo UI with the L2 app, these template issues were fixed:
 
 ## 8. Ideas for next iterations
 
-- Tighter LiDAR-inertial fusion (an error-state Kalman filter using the accelerometer too) and
-  loop closure for long walks
-- Record raw packets during a scan for later reprocessing, and replay them through `l2sim`
+- Loop closure and pose-graph optimisation for long walks
+- Online estimation of the IMU-to-lidar time offset and extrinsic calibration
 - Voxel down‑sampling, outlier removal, ground‑plane fitting and measurements
 - Work‑mode configuration (wide 192° FOV, 2D mode, power‑on standby) and IP configuration from the app
 - Exporting to LAS/LAZ and E57

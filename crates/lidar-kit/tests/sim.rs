@@ -1,7 +1,9 @@
 //! End-to-end: simulated L2 bytes → framer → decoder → handheld odometry.
 
-use lidar_kit::odometry::{HandheldConfig, HandheldOdometry, HandheldPhase, ImuSample, TimedPoint};
-use lidar_kit::sim::{handheld_pose, FakeLidar};
+use lidar_kit::odometry::{
+    surface_thickness, HandheldConfig, HandheldOdometry, HandheldPhase, ImuSample, Pose, TimedPoint,
+};
+use lidar_kit::sim::{handheld_pose, walking_pose, FakeLidar, SimNoise};
 use lidar_kit::{LidarPacket, PacketFramer};
 
 #[test]
@@ -87,4 +89,101 @@ fn odometry_tracks_simulated_packet_stream() {
     );
     assert!(status.frames_processed > 50);
     assert!(err < 0.1, "final position error {err} m");
+}
+
+/// Streams simulated packets from `start` to `end` seconds into a fresh odometry.
+fn run_stream(
+    lidar: &mut FakeLidar,
+    pose: impl Fn(f64) -> Pose + Copy,
+    start: f64,
+    end: f64,
+    with_imu: bool,
+) -> HandheldOdometry {
+    let mut odometry = HandheldOdometry::new(HandheldConfig::default());
+    let mut framer = PacketFramer::new();
+    let (rate, imu_rate) = (216.0, 250.0);
+    let (mut t_pts, mut t_imu) = (start, start);
+    let mut timed: Vec<TimedPoint> = Vec::new();
+    while t_pts < end {
+        while with_imu && t_imu <= t_pts {
+            framer.feed_with(&lidar.imu_packet(t_imu, pose), |p| {
+                if let LidarPacket::Imu(imu) = p {
+                    odometry.add_imu(&ImuSample::from(&imu));
+                }
+            });
+            t_imu += 1.0 / imu_rate;
+        }
+        framer.feed_with(&lidar.point_packet(t_pts, 1.0 / rate, pose), |p| {
+            if let LidarPacket::Points(pp) = p {
+                timed.clear();
+                pp.append_timed_points(&mut timed, 0.0, 100.0);
+                odometry.add_points(&timed);
+                odometry.process();
+            }
+        });
+        t_pts += 1.0 / rate;
+    }
+    odometry.flush();
+    odometry
+}
+
+#[test]
+fn lidar_inertial_odometry_keeps_walls_sharp_on_a_noisy_walk() {
+    let mut lidar = FakeLidar::new(3);
+    lidar.clock_offset = 1000.0;
+    lidar.noise = SimNoise::default();
+    let pose = |t: f64| walking_pose(t, 2.0);
+    let seconds = 15.0;
+    let odometry = run_stream(&mut lidar, pose, 0.0, seconds, true);
+    let status = odometry.status().clone();
+    assert!(matches!(odometry, HandheldOdometry::Lio(_)));
+    assert_eq!(status.phase, HandheldPhase::Tracking);
+    assert!(!status.started_moving);
+    let err = (status.pose.translation - pose(seconds).translation).length();
+    let th = surface_thickness(odometry.output(), 0.4);
+    println!(
+        "noisy walk: {} frames, {:.2} m, final error {:.1} mm, thickness median {:.1} mm p90 {:.1} mm ({} patches)",
+        status.frames_processed,
+        status.distance_travelled,
+        err * 1000.0,
+        th.median * 1000.0,
+        th.p90 * 1000.0,
+        th.patches
+    );
+    assert!(status.distance_travelled > 5.0);
+    assert!(err < 0.03, "final position error {err} m");
+    // The simulated range noise alone gives ~11 mm.
+    assert!(th.patches > 100);
+    assert!(th.p90 < 0.016, "wall thickness p90 {} m", th.p90);
+}
+
+#[test]
+fn falls_back_to_lidar_only_without_imu() {
+    let mut lidar = FakeLidar::new(5);
+    lidar.clock_offset = 200.0;
+    let pose = |t: f64| handheld_pose(t, 2.0);
+    let odometry = run_stream(&mut lidar, pose, 0.0, 8.0, false);
+    assert!(matches!(odometry, HandheldOdometry::Icp(_)));
+    let status = odometry.status();
+    assert_eq!(status.phase, HandheldPhase::Tracking);
+    let err = (status.pose.translation - pose(8.0).translation).length();
+    assert!(err < 0.1, "final position error {err} m");
+}
+
+#[test]
+fn notices_a_start_on_the_move() {
+    let mut lidar = FakeLidar::new(9);
+    lidar.clock_offset = 300.0;
+    lidar.noise = SimNoise::default();
+    let pose = |t: f64| walking_pose(t, 1.0);
+    let odometry = run_stream(&mut lidar, pose, 4.0, 10.0, true);
+    let status = odometry.status();
+    assert!(status.started_moving);
+    assert_eq!(status.phase, HandheldPhase::Tracking);
+    // The odometry's origin is wherever tracking started, so compare frame-free quantities.
+    let start = odometry.trajectory()[0];
+    let moved = (status.pose.translation - start).length();
+    let truth_moved = (pose(10.0).translation - pose(4.0).translation).length();
+    println!("moving start: moved {moved:.3} m, truth {truth_moved:.3} m");
+    assert!((moved - truth_moved).abs() < 0.1, "moved {moved} m, truth {truth_moved} m");
 }

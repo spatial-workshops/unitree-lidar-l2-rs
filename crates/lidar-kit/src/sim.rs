@@ -31,6 +31,16 @@ impl Aabb {
         }
         (tmin > 0.0).then_some(tmin)
     }
+
+    /// Unsigned distance from `p` to the box surface.
+    pub fn distance(&self, p: Vec3) -> f32 {
+        let c = (self.lo + self.hi) / 2.0;
+        let h = (self.hi - self.lo) / 2.0;
+        let q = (p - c).abs() - h;
+        let outside = q.max(Vec3::ZERO).length();
+        let inside = q.max_element().min(0.0);
+        (outside + inside).abs()
+    }
 }
 
 /// A room with some furniture; the sensor sits inside it.
@@ -46,10 +56,10 @@ impl Default for Scene {
         Self {
             room: Aabb::new([-3.0, -3.0, -0.8], [5.0, 3.0, 2.2]),
             boxes: vec![
-                (Aabb::new([1.5, -1.0, -0.8], [3.0, 0.0, -0.05]), 60.0), // table
+                (Aabb::new([2.6, 0.3, -0.8], [4.0, 1.2, -0.05]), 60.0),    // table
                 (Aabb::new([1.75, 1.35, -0.8], [2.25, 1.85, 1.0]), 180.0), // pillar
-                (Aabb::new([-2.9, 1.8, -0.8], [-1.6, 2.9, 1.2]), 90.0),  // cabinet
-                (Aabb::new([3.6, -2.9, -0.8], [4.9, -2.2, 1.6]), 120.0), // shelf
+                (Aabb::new([-2.9, 1.8, -0.8], [-1.6, 2.9, 1.2]), 90.0),    // cabinet
+                (Aabb::new([3.6, -2.9, -0.8], [4.9, -2.2, 1.6]), 120.0),   // shelf
             ],
         }
     }
@@ -70,6 +80,17 @@ impl Scene {
         }
         (best.0.is_finite() && best.0 > 0.0).then_some(best)
     }
+
+    /// Distance from `p` to the nearest surface (walls, floor, ceiling or furniture).
+    pub fn distance(&self, p: Vec3) -> f32 {
+        let q = p - self.room.lo;
+        let r = self.room.hi - p;
+        let mut d = q.min_element().min(r.min_element()).abs();
+        for (b, _) in &self.boxes {
+            d = d.min(b.distance(p));
+        }
+        d
+    }
 }
 
 /// Sensor motion for handheld simulation: held still for `still_time`, then a slow loop.
@@ -86,6 +107,98 @@ pub fn handheld_pose(t: f64, still_time: f64) -> Pose {
     Pose::new(q.normalize(), p)
 }
 
+/// Realistic handheld motion: held still for `still_time`, then walked slowly around a loop
+/// in the default scene with footstep bob, sway, hand tremor and turns to look around.
+pub fn walking_pose(t: f64, still_time: f64) -> Pose {
+    let tau = (t - still_time).max(0.0);
+    let ramp = if tau < 1.5 {
+        let u = tau / 1.5;
+        u * u * (3.0 - 2.0 * u)
+    } else {
+        1.0
+    } as f32;
+    // Walk an ellipse (≈ 9.3 m around, starting at the origin) at ≈ 0.55 m/s.
+    let s = 0.55 * (tau - 0.75 * (1.0 - (-tau / 0.75).exp())); // smooth start
+    let w = (2.0 * std::f64::consts::PI / 9.3) * s;
+    let path = Vec3::new(1.8 * w.sin() as f32, -1.1 * (1.0 - w.cos()) as f32, 0.0);
+    let heading = (-1.1 * w.sin()).atan2(1.8 * w.cos()) as f32; // tangent of the ellipse
+    let tf = tau as f32;
+    let step = 1.8f32; // steps per second
+                       // Smooth vertical bob, twice per stride (a real gait has no velocity jumps).
+    let bob = -0.009 * (2.0 * PI * step * tf).cos();
+    let sway = 0.012 * (PI * step * tf).sin();
+    let side = Vec3::new(-heading.sin(), heading.cos(), 0.0);
+    let p = path + (side * sway + Vec3::Z * bob) * ramp;
+    // Look around: the sensor yaws ±40° about the walking direction, with a slow nod and
+    // tremor (incommensurate 6–11 Hz components, ≈ 0.15°).
+    let tremor = |f1: f32, f2: f32, f3: f32| {
+        0.0012 * (2.0 * PI * f1 * tf).sin()
+            + 0.0009 * (2.0 * PI * f2 * tf + 1.3).sin()
+            + 0.0007 * (2.0 * PI * f3 * tf + 2.1).sin()
+    };
+    let yaw = (heading + 0.7 * (0.35 * tf).sin()) * ramp + tremor(6.3, 8.9, 11.4);
+    let pitch = (0.08 * (0.5 * tf).sin() + 0.012 * (2.0 * PI * step * tf).sin()) * ramp + tremor(7.1, 9.7, 10.3);
+    let roll = (0.05 * (0.4 * tf + 1.0).sin() + 0.01 * (PI * step * tf).sin()) * ramp + tremor(6.7, 8.3, 12.1);
+    let q = Quat::from_axis_angle(Vec3::Z, yaw)
+        * Quat::from_axis_angle(Vec3::Y, pitch)
+        * Quat::from_axis_angle(Vec3::X, roll);
+    Pose::new(q.normalize(), p)
+}
+
+/// Sensor imperfections for simulation. The defaults roughly match an L2: ±2 cm range
+/// accuracy, a consumer-grade 6-axis IMU 1.7 cm from the optical centre.
+#[derive(Debug, Clone, Copy)]
+pub struct SimNoise {
+    /// Range noise: standard deviation (m), Gaussian.
+    pub range_sigma: f32,
+    /// Additional range noise per metre of distance.
+    pub range_sigma_per_m: f32,
+    /// Gyro white noise per sample (rad/s) and constant bias.
+    pub gyro_sigma: f32,
+    pub gyro_bias: Vec3,
+    /// Accelerometer white noise per sample (m/s²) and constant bias.
+    pub accel_sigma: f32,
+    pub accel_bias: Vec3,
+    /// Position of the IMU in the lidar frame (m).
+    pub imu_offset: Vec3,
+}
+
+impl SimNoise {
+    /// Nearly ideal sensor (for protocol tests).
+    pub const IDEAL: SimNoise = SimNoise {
+        range_sigma: 0.003,
+        range_sigma_per_m: 0.0,
+        gyro_sigma: 0.0006,
+        gyro_bias: Vec3::ZERO,
+        accel_sigma: 0.0,
+        accel_bias: Vec3::ZERO,
+        imu_offset: Vec3::ZERO,
+    };
+}
+
+impl Default for SimNoise {
+    fn default() -> Self {
+        Self {
+            range_sigma: 0.01,
+            range_sigma_per_m: 0.001,
+            gyro_sigma: 0.004,
+            gyro_bias: Vec3::new(0.004, -0.006, 0.003),
+            accel_sigma: 0.04,
+            accel_bias: Vec3::new(0.05, -0.03, 0.04),
+            // Unitree's IMU→lidar extrinsic puts the lidar origin at (7.7, 14.7, −6.7) mm in
+            // the IMU frame, so the IMU sits at the negative of that in the lidar frame.
+            imu_offset: Vec3::new(-0.007698, -0.014655, 0.00667),
+        }
+    }
+}
+
+/// Standard normal sample (Box–Muller).
+pub fn gaussian(rng: &mut SplitMix64) -> f32 {
+    let u1 = rng.next_unit().max(1e-12);
+    let u2 = rng.next_unit();
+    ((-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()) as f32
+}
+
 pub struct FakeLidar {
     pub scene: Scene,
     rng: SplitMix64,
@@ -93,7 +206,7 @@ pub struct FakeLidar {
     theta: f32,
     /// Lidar clock (seconds) when the simulation started.
     pub clock_offset: f64,
-    pub gyro_bias: Vec3,
+    pub noise: SimNoise,
 }
 
 impl FakeLidar {
@@ -104,7 +217,7 @@ impl FakeLidar {
             seq: 0,
             theta: 0.0,
             clock_offset: 0.0,
-            gyro_bias: Vec3::ZERO,
+            noise: SimNoise::IDEAL,
         }
     }
 
@@ -137,7 +250,8 @@ impl FakeLidar {
             let dir = Vec3::new(-theta.sin() * alpha.cos(), theta.cos() * alpha.cos(), alpha.sin());
             let p = pose(t + j as f64 * time_increment as f64);
             if let Some((range, reflect)) = self.scene.cast(p.translation, p.rotation * dir) {
-                let noisy = range + (self.rng.next_unit() as f32 - 0.5) * 0.01;
+                let sigma = self.noise.range_sigma + self.noise.range_sigma_per_m * range;
+                let noisy = range + gaussian(&mut self.rng) * sigma;
                 if noisy > 0.05 && noisy < 60.0 {
                     ranges[j] = (noisy * 1000.0).round() as u16;
                     intensities[j] = (reflect + (self.rng.next_unit() as f32 - 0.5) * 20.0).clamp(0.0, 255.0) as u8;
@@ -168,7 +282,8 @@ impl FakeLidar {
         make_packet(packet_type::POINT_DATA, &payload)
     }
 
-    /// One IMU packet at simulation time `t`, consistent with `pose`.
+    /// One IMU packet at simulation time `t`, consistent with `pose` (the IMU sits at
+    /// `noise.imu_offset` in the lidar frame, with the same axes).
     pub fn imu_packet(&mut self, t: f64, pose: impl Fn(f64) -> Pose) -> Vec<u8> {
         let h = 1e-3;
         let (qa, qb) = (pose(t - h).rotation, pose(t + h).rotation);
@@ -180,15 +295,19 @@ impl FakeLidar {
         } else {
             Vec3::Z
         };
-        let noise = |rng: &mut SplitMix64| (rng.next_unit() as f32 - 0.5) * 0.002;
-        let gyro = axis * angle / (2.0 * h) as f32
-            + self.gyro_bias
-            + Vec3::new(noise(&mut self.rng), noise(&mut self.rng), noise(&mut self.rng));
-        let dt = 0.01;
-        let (p0, p1, p2) = (pose(t - dt).translation, pose(t).translation, pose(t + dt).translation);
-        let a = (p2 - 2.0 * p1 + p0) / (dt * dt) as f32;
-        let accel = pose(t).rotation.inverse() * (a + Vec3::new(0.0, 0.0, 9.81));
+        let n = self.noise;
+        let mut white =
+            |sigma: f32| Vec3::new(gaussian(&mut self.rng), gaussian(&mut self.rng), gaussian(&mut self.rng)) * sigma;
+        let gyro = axis * angle / (2.0 * h) as f32 + n.gyro_bias + white(n.gyro_sigma);
+        // Acceleration of the IMU point by finite differences (includes the lever-arm terms).
+        let dt = 0.002;
+        let imu_at = |s: f64| {
+            let p = pose(s);
+            p.translation + p.rotation * n.imu_offset
+        };
+        let a = (imu_at(t + dt) - 2.0 * imu_at(t) + imu_at(t - dt)) / (dt * dt) as f32;
         let q = pose(t).rotation;
+        let accel = q.inverse() * (a + Vec3::new(0.0, 0.0, 9.81)) + n.accel_bias + white(n.accel_sigma);
 
         let mut payload = Vec::with_capacity(56);
         self.info(&mut payload, 56, t);

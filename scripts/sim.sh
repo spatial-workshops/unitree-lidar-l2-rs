@@ -3,7 +3,8 @@
 # passed through:
 #
 #   scripts/sim.sh                  # static sensor in a synthetic room
-#   scripts/sim.sh --handheld       # sensor held still for 3 s, then moved along a loop
+#   scripts/sim.sh --handheld       # sensor held still for 3 s, then carried around the room
+#   scripts/sim.sh --replay F.l2raw # replays a raw recording made with Files › Record Raw Data…
 #
 # In the viewer, set Lidar IP to 127.0.0.1 and click Connect.
 set -euo pipefail

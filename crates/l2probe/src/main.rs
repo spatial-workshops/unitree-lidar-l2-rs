@@ -81,7 +81,7 @@ fn main() {
                 }
             }
         }),
-        Some(Arc::new(move |bytes| c2.note_datagram(bytes))),
+        Some(Arc::new(move |bytes: &[u8]| c2.note_datagram(bytes.len()))),
     );
     if let Err(e) = started {
         println!("error: {e}");

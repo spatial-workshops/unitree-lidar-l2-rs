@@ -315,6 +315,38 @@ impl Controls {
         .detach();
     }
 
+    fn record_raw(&mut self, cx: &mut Context<Self>) {
+        let name = format!("L2-{}.l2raw", chrono::Local::now().format("%Y%m%d-%H%M%S"));
+        let directory = self
+            .prefs
+            .last_directory
+            .clone()
+            .filter(|d| d.is_dir())
+            .or_else(dirs::document_dir)
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let rx = cx.prompt_for_new_path(&directory, Some(&name));
+        cx.spawn(async move |this, cx| {
+            let result = rx.await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(Ok(Some(mut path))) => {
+                        if path.extension().is_none() {
+                            path.set_extension("l2raw");
+                        }
+                        this.remember_directory(&path);
+                        this.send(Command::StartRecording { path });
+                    }
+                    Ok(Err(e)) => this.error = Some(("Could not show the save dialog".into(), e.to_string())),
+                    _ => {}
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn remember_directory(&mut self, path: &std::path::Path) {
         if let Some(dir) = path.parent() {
             self.prefs.last_directory = Some(dir.to_path_buf());
@@ -649,7 +681,7 @@ impl Controls {
         if mode == ScanMode::Handheld {
             body = body.child(checkbox(
                 "use-imu",
-                "Use IMU (gyro) for motion correction",
+                "Use IMU for motion correction (recommended)",
                 self.prefs.handheld_uses_imu,
                 busy,
                 cx,
@@ -817,20 +849,48 @@ impl Controls {
 
     fn files_section(&self, cx: &Context<Self>) -> impl IntoElement {
         let running = self.renderer_running();
-        section("Files").child(
-            card().child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(button("open-ply", "Open PLY…", ButtonStyle::Normal, !running, cx, |this, _, cx| {
-                        this.open_ply(cx)
-                    }))
-                    .child(button("demo", "Load Demo Cloud", ButtonStyle::Normal, !running, cx, |this, _, _| {
-                        this.send(Command::LoadDemo)
-                    })),
-            ),
-        )
+        let mut body = card().child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .child(button("open-ply", "Open PLY…", ButtonStyle::Normal, !running, cx, |this, _, cx| {
+                    this.open_ply(cx)
+                }))
+                .child(button("demo", "Load Demo Cloud", ButtonStyle::Normal, !running, cx, |this, _, _| {
+                    this.send(Command::LoadDemo)
+                })),
+        );
+        body = body.child(divider());
+        if let Some(rec) = &self.engine.recording {
+            body = body
+                .child(status_line(
+                    RED,
+                    format!("● Recording {} · {} s · {:.1} MB", rec.file_name, rec.seconds, rec.megabytes),
+                ))
+                .child(div().flex().child(button(
+                    "stop-recording",
+                    "Stop Recording",
+                    ButtonStyle::Normal,
+                    false,
+                    cx,
+                    |this, _, _| this.send(Command::StopRecording),
+                )));
+        } else {
+            body = body
+                .child(div().flex().child(button(
+                    "record-raw",
+                    "Record Raw Data…",
+                    ButtonStyle::Normal,
+                    !running || !self.is_connected(),
+                    cx,
+                    |this, _, cx| this.record_raw(cx),
+                )))
+                .child(caption(
+                    "Saves the lidar's raw packets (.l2raw, about 15 MB per minute) so a session can be replayed with l2sim or reprocessed with l2replay.",
+                ));
+        }
+        section("Files").child(body)
     }
 
     fn renderer_footer(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -873,7 +933,7 @@ fn handheld_status(h: &HandheldInfo) -> impl IntoElement {
             .child(status_line(GREEN, "● Tracking"))
             .child(caption(format!("{:.1} m travelled · {} frames", h.distance_travelled, h.frames_processed)))
             .child(caption(format!(
-                "ICP: {} matches · {} iter · RMSE {:.1} cm",
+                "{} matches · {} iterations · residual {:.1} cm",
                 h.last_correspondences,
                 h.last_iterations,
                 h.last_rmse * 100.0
@@ -882,6 +942,12 @@ fn handheld_status(h: &HandheldInfo) -> impl IntoElement {
             col = col.child(status_line(
                 ORANGE,
                 format!("{} frames could not be registered — slow down", h.frames_degraded),
+            ));
+        }
+        if h.started_moving {
+            col = col.child(status_line(
+                ORANGE,
+                "The scanner was moving when the scan started; hold it still for a second at the start for the sharpest result",
             ));
         }
         if !h.imu_in_sync {
