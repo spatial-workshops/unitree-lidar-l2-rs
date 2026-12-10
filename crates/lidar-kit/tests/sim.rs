@@ -225,3 +225,50 @@ fn a_still_start_with_real_l2_imu_noise_is_not_taken_for_motion() {
     assert!(err < 0.03, "final position error {err} m");
     assert!(th.p90 < 0.016, "wall thickness p90 {} m", th.p90);
 }
+
+#[test]
+fn capture_levels_a_lidar_lying_on_its_side() {
+    use lidar_kit::CaptureBuffer;
+    // Cable up, dome sideways (the lidar's −X axis up), slightly off, standing still, with a
+    // real L2's IMU vibration noise at 1 kHz.
+    let mount = glam::Quat::from_rotation_y(std::f32::consts::FRAC_PI_2) * glam::Quat::from_rotation_x(0.1);
+    let pose = move |_t: f64| Pose::new(mount, glam::Vec3::new(0.0, 0.0, 1.2));
+    let mut lidar = FakeLidar::new(21);
+    lidar.clock_offset = 50.0;
+    lidar.noise =
+        SimNoise { gyro_sigma: 0.063, accel_sigma: 0.56, accel_bias: glam::Vec3::ZERO, ..SimNoise::default() };
+    let capture = CaptureBuffer::default();
+    let mut framer = PacketFramer::new();
+    let mut raw = Vec::new();
+    capture.begin_scan();
+    let (mut t_pts, mut t_imu) = (0.0f64, 0.0f64);
+    while t_pts < 2.0 {
+        while t_imu <= t_pts {
+            framer.feed_with(&lidar.imu_packet(t_imu, pose), |p| capture.ingest(&p));
+            t_imu += 0.001;
+        }
+        framer.feed_with(&lidar.point_packet(t_pts, 1.0 / 216.0, pose), |p| {
+            if let LidarPacket::Points(pp) = &p {
+                raw.extend(pp.points_in_range(0.05, 100.0));
+            }
+            capture.ingest(&p);
+        });
+        t_pts += 1.0 / 216.0;
+    }
+    let levelled = capture.end_scan();
+    assert_eq!(levelled.len(), raw.len());
+    // Height above or below the sensor must match the truth (heading is free).
+    let mut dz: Vec<f32> =
+        levelled.iter().zip(&raw).map(|(l, r)| (l.z - (mount * glam::Vec3::new(r.x, r.y, r.z)).z).abs()).collect();
+    dz.sort_by(f32::total_cmp);
+    let (median, p99) = (dz[dz.len() / 2], dz[dz.len() * 99 / 100]);
+    println!("levelling: median height error {:.1} mm, p99 {:.1} mm", median * 1e3, p99 * 1e3);
+    // Without accelerometer bias; a real bias of b m/s² tilts the result by about b / 9.8 rad.
+    assert!(p99 < 0.015, "p99 height error {p99} m");
+
+    // The live window is levelled too.
+    let r = capture.live_levelling().expect("levelling active");
+    let up = r.inverse() * glam::Vec3::Z;
+    let truth = mount.inverse() * glam::Vec3::Z;
+    assert!(up.angle_between(truth) < 0.02, "live up {up:?} vs {truth:?}");
+}

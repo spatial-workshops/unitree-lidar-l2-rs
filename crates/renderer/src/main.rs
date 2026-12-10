@@ -130,7 +130,10 @@ impl App {
             Command::StartScan { mode, duration, use_imu } => self.session.start_scan(mode, duration, use_imu),
             Command::FinishScan => self.session.finish_scan(),
             Command::SetSource { source } => self.session.set_source(source),
-            Command::Display { settings } => self.settings = settings,
+            Command::Display { settings } => {
+                self.session.set_levelling(settings.level_with_gravity);
+                self.settings = settings;
+            }
             Command::RangeFilter { min, max } => self.session.set_range_filter(min, max),
             Command::ResetView => self.reset_view(),
             Command::LoadDemo => self.session.load_demo(),

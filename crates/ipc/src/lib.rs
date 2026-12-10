@@ -62,6 +62,13 @@ pub struct DisplaySettings {
     pub show_grid: bool,
     pub show_axes: bool,
     pub show_trajectory: bool,
+    /// Rotate live points and static scans so gravity (from the IMU) points along −Z.
+    #[serde(default = "default_true")]
+    pub level_with_gravity: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for DisplaySettings {
@@ -72,6 +79,7 @@ impl Default for DisplaySettings {
             show_grid: true,
             show_axes: true,
             show_trajectory: true,
+            level_with_gravity: true,
         }
     }
 }

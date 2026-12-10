@@ -152,6 +152,10 @@ impl Session {
         self.path_update.take()
     }
 
+    pub fn set_levelling(&self, on: bool) {
+        self.capture.set_levelling(on);
+    }
+
     pub fn set_displayed_points(&mut self, n: usize) {
         self.displayed_points = n;
     }

@@ -879,6 +879,17 @@ impl Controls {
                     },
                 ))
                 .child(checkbox(
+                    "level",
+                    "Level with gravity (IMU)",
+                    d.level_with_gravity,
+                    false,
+                    cx,
+                    |this: &mut Self, cx| {
+                        this.set_display(|d| d.level_with_gravity = !d.level_with_gravity);
+                        cx.notify();
+                    },
+                ))
+                .child(checkbox(
                     "path",
                     "Sensor path (handheld)",
                     d.show_trajectory,

@@ -85,7 +85,7 @@ The lidar **sends its data to 192.168.1.2:6201**, so your Ethernet adapter must 
    scripts/probe.sh
    ```
    It prints one line per second, `[  1s] datagrams … point pkts … imu pkts … points …`. Expect
-   about 216 point packets (≈ 64 k points) and 250 IMU packets per second, plus a few sample
+   about 216 point packets (≈ 64 k points) and about 1000 IMU packets per second (older firmware: 250), plus a few sample
    XYZ points. If `imu pkts` stays at 0, the IMU is switched off in the lidar's stored work
    mode. Handheld scans need it, so turn it back on with `scripts/probe.sh --work-mode 0` (the
    factory setting) or with *Device › Lidar settings* in the app (see §3).
@@ -138,7 +138,7 @@ scripts/run.sh
 | `scripts/build.sh [release\|debug]` | `cargo build` of every binary. On macOS it also assembles and ad‑hoc signs `build/L2Viewer.app`; on Linux it copies the binaries to `build/` |
 | `scripts/run.sh [--no-build] [--sim [--handheld]]` | Builds, then runs the viewer in the foreground (logs appear in the terminal). `--sim` also starts the fake lidar |
 | `scripts/probe.sh [args]` | Command-line connection test (`--help` for options) |
-| `scripts/sim.sh [--handheld \| --replay FILE.l2raw [--loop]] [--work-mode N]` | Runs the fake lidar on 127.0.0.1, optionally replaying a recording. `--work-mode 4` starts it with the IMU off, like a misconfigured L2 |
+| `scripts/sim.sh [--handheld \| --replay FILE.l2raw [--loop]] [--sideways] [--work-mode N]` | Runs the fake lidar on 127.0.0.1, optionally replaying a recording. `--sideways` mounts it on its side, cable up; `--work-mode 4` starts it with the IMU off, like a misconfigured L2 |
 | `scripts/test.sh` | Runs all tests in release mode (the odometry simulations are slow in debug) |
 | `scripts/clean.sh` | Deletes `target/` and `build/` |
 
@@ -199,6 +199,15 @@ on the right. Closing the controls window quits the app. If you close the 3D win
      to the 2nd–98th percentile)
    - point size
    - a 1 m ground grid, the axes (X red, Y green, Z blue) and, for handheld scans, the sensor path
+   - **Level with gravity (IMU)** (on by default) rotates the live view and static scans so that
+     gravity, measured by the lidar's IMU, points down −Z and the floor is the XY plane,
+     however the lidar is mounted or held (for example on its side with the cable up). The
+     live view follows a gravity estimate averaged over about half a second; a static scan is
+     levelled when it finishes, from the mean gravity during the scan, and exports that way.
+     Handheld scans are always levelled (the filter measures gravity in the still second).
+     Heading (rotation about Z) is left as the lidar sees it. An accelerometer bias of
+     0.05 m/s² tilts the result by about 0.3°. Without IMU data, points stay in the lidar's
+     own frame.
    - the *Range filter* discards returns closer or farther than the limits you set. Use it to
      remove hits on the mount or far‑away clutter
 6. **Files:**
@@ -237,7 +246,7 @@ How it works (`crates/lidar-kit/src/odometry/lio.rs`). The design follows Unitre
 |---|---|
 | Timestamps | Every point gets its own time (packet stamp + per-sample time step, as in the Unitree SDK). IMU samples use the same lidar clock. |
 | Initialization | During the still second, the mean accelerometer reading gives gravity (the map's +Z) and the mean gyro reading gives the gyro bias. Any orientation works, including holding the lidar on its side. If the sensor was actually moving, the app says so and lets the filter settle before points are kept. Motion is judged from 0.1 s averages of the gyro, because the L2's IMU (1 kHz on current firmware) picks up strong vibration from the lidar's motor: about 0.06 rad/s and 0.6 m/s² per sample even at rest. |
-| IMU propagation | An iterated error-state Kalman filter carries orientation, position, velocity and both IMU biases. Each 250 Hz IMU sample propagates the state and its covariance. |
+| IMU propagation | An iterated error-state Kalman filter carries orientation, position, velocity and both IMU biases. Each IMU sample (1 kHz on current firmware) propagates the state and its covariance. |
 | Deskew | Points are collected in 0.1 s frames. The IMU-propagated pose history moves every point to where the sensor was when that point was measured, which removes the smear from walking and turning during the sweep. |
 | Update | Each frame is thinned to 20 cm voxel centroids. Every centroid is matched to a plane fitted to its 5 nearest map points, and the point-to-plane distances correct the state over a few iterations (rayon-parallel). |
 | Extrinsics | The L2's IMU-to-lidar offset (7.7, 14.7, −6.7 mm) is built in, so rotation doesn't show up as a false translation. |
@@ -348,7 +357,7 @@ One JSON object per line. Commands are tagged by `cmd`:
 | `start_scan` | `mode` (`static`\|`handheld`), `duration` (s), `use_imu` |
 | `finish_scan` | — (ends a handheld scan early) |
 | `set_source` | `source` (`live`\|`scan`) |
-| `display` | `settings`: `color_field`, `point_size`, `show_grid`, `show_axes`, `show_trajectory` |
+| `display` | `settings`: `color_field`, `point_size`, `show_grid`, `show_axes`, `show_trajectory`, `level_with_gravity` |
 | `range_filter` | `min`, `max` (m) |
 | `reset_view`, `load_demo`, `raise`, `quit` | — |
 | `open_ply`, `export_ply`, `export_trajectory` | `path` |

@@ -19,6 +19,7 @@ struct Args {
     replay: Option<std::path::PathBuf>,
     looped: bool,
     work_mode: u32,
+    sideways: bool,
 }
 
 fn usage() -> ! {
@@ -28,6 +29,7 @@ fn usage() -> ! {
          --handheld   walk the virtual sensor around the room (after --still seconds, default 3)\n\
          --replay F   stream a raw recording (.l2raw) instead of simulating; --loop repeats it\n\
          --rate       point packets per second (default 216, like the real L2)\n\
+         --sideways   lidar on its side, cable up (its −X axis up), as some handheld rigs and robots mount it\n\
          --work-mode N  starting work mode bits (default 0); 4 = IMU off, 16 = standby on power-up"
     );
     std::process::exit(2)
@@ -43,6 +45,7 @@ fn parse_args() -> Args {
         replay: None,
         looped: false,
         work_mode: 0,
+        sideways: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -55,6 +58,7 @@ fn parse_args() -> Args {
             "--rate" => a.rate = val().parse().unwrap_or_else(|_| usage()),
             "--replay" => a.replay = Some(val().into()),
             "--loop" => a.looped = true,
+            "--sideways" => a.sideways = true,
             "--work-mode" => a.work_mode = val().parse().unwrap_or_else(|_| usage()),
             _ => usage(),
         }
@@ -139,16 +143,25 @@ fn main() -> std::io::Result<()> {
             next_imu = now;
             continue;
         };
-        let (handheld, still) = (args.handheld, args.still);
-        let pose =
-            move |t: f64| if handheld { walking_pose(t - since, still) } else { walking_pose(0.0, f64::INFINITY) };
+        let (handheld, still, sideways) = (args.handheld, args.still, args.sideways);
+        let pose = move |t: f64| {
+            let p = if handheld { walking_pose(t - since, still) } else { walking_pose(0.0, f64::INFINITY) };
+            if sideways {
+                lidar_kit::odometry::Pose::new(
+                    p.rotation * glam::Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+                    p.translation,
+                )
+            } else {
+                p
+            }
+        };
 
         while next_imu <= now {
             if mode.imu() {
                 let pkt = lidar.imu_packet(next_imu, pose);
                 let _ = socket.send_to(&pkt, args.host);
             }
-            next_imu += 1.0 / 250.0;
+            next_imu += 1.0 / 1000.0; // the L2 samples its IMU at 1 kHz
         }
         while next_points <= now {
             let pkt = lidar.point_packet(next_points, packet_dt, pose);

@@ -2,9 +2,16 @@
 //!
 //! Keeps a rolling window of the most recent points for the live preview, collects every
 //! point while a scan is running, and tracks statistics about the stream.
+//!
+//! With levelling on, points are rotated so that gravity (measured by the lidar's IMU) points
+//! along −Z, whichever way the lidar is mounted or held: the floor becomes the XY plane. The
+//! live preview uses a running gravity estimate; a static scan is levelled when it ends,
+//! from the mean gravity over the scan.
 
 use crate::cloud::LidarPoint;
+use crate::odometry::rotation_between;
 use crate::protocol::{LidarAckPacket, LidarImuPacket, LidarInsideState, LidarPacket, LidarVersionPacket};
+use glam::{Quat, Vec3};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -37,6 +44,25 @@ struct Inner {
     range_min: f32,
     range_max: f32,
     tap: Option<PacketTap>,
+    level: bool,
+    /// Low-passed accelerometer reading (any units; only its direction is used).
+    gravity: Option<Vec3>,
+    gravity_samples: usize,
+    last_imu_time: Option<f64>,
+    /// Sum of accelerometer readings while a scan runs.
+    scan_gravity: Vec3,
+    scan_gravity_samples: usize,
+}
+
+/// Time constant of the live gravity estimate (s): long enough to average out the motor
+/// vibration the L2's IMU picks up, short enough to follow the sensor being turned.
+const GRAVITY_TIME_CONSTANT: f64 = 0.5;
+/// IMU samples needed before levelling starts.
+const MIN_GRAVITY_SAMPLES: usize = 50;
+
+/// Rotation that takes `gravity_up` (the accelerometer's reading at rest, which points up) to +Z.
+fn levelling(gravity_up: Vec3) -> Option<Quat> {
+    (gravity_up.length_squared() > 1e-6).then(|| rotation_between(gravity_up.normalize(), Vec3::Z))
 }
 
 pub struct CaptureBuffer {
@@ -65,6 +91,12 @@ impl CaptureBuffer {
                 range_min: 0.05,
                 range_max: 100.0,
                 tap: None,
+                level: true,
+                gravity: None,
+                gravity_samples: 0,
+                last_imu_time: None,
+                scan_gravity: Vec3::ZERO,
+                scan_gravity_samples: 0,
             }),
             live_capacity,
             max_scan_points,
@@ -92,6 +124,18 @@ impl CaptureBuffer {
         g.stats.last_packet_at = Some(Instant::now());
     }
 
+    /// Level points with gravity from the IMU (on by default). Without IMU data, points stay
+    /// in the lidar's own frame.
+    pub fn set_levelling(&self, on: bool) {
+        self.inner.lock().unwrap().level = on;
+    }
+
+    /// The rotation currently applied to live points (identity when not levelling).
+    pub fn live_levelling(&self) -> Option<Quat> {
+        let g = self.inner.lock().unwrap();
+        g.live_rotation()
+    }
+
     pub fn set_tap(&self, tap: Option<PacketTap>) {
         self.inner.lock().unwrap().tap = tap;
     }
@@ -108,9 +152,14 @@ impl CaptureBuffer {
                     let g = self.inner.lock().unwrap();
                     (g.range_min, g.range_max)
                 };
-                let pts = p.points_in_range(lo, hi);
+                let mut pts = p.points_in_range(lo, hi);
                 let mut g = self.inner.lock().unwrap();
                 let g = &mut *g;
+                // Scan points stay raw until the scan ends; the live window is levelled now.
+                let raw_for_scan = (g.scanning && g.level).then(|| pts.clone());
+                if let Some(r) = g.live_rotation() {
+                    rotate(&mut pts, r);
+                }
                 g.stats.point_packets += 1;
                 g.stats.points_received += pts.len();
                 g.stats.state = Some(p.state);
@@ -126,13 +175,30 @@ impl CaptureBuffer {
                 g.ring_revision += 1;
                 if g.scanning && g.scan_points.len() < self.max_scan_points {
                     let room = self.max_scan_points - g.scan_points.len();
-                    g.scan_points.extend_from_slice(&pts[..pts.len().min(room)]);
+                    let src = raw_for_scan.as_deref().unwrap_or(&pts);
+                    g.scan_points.extend_from_slice(&src[..src.len().min(room)]);
                 }
             }
             LidarPacket::Imu(imu) => {
                 let mut g = self.inner.lock().unwrap();
                 g.stats.imu_packets += 1;
                 g.stats.imu = Some(*imu);
+                let a = Vec3::from_array(imu.linear_acceleration);
+                if a.is_finite() && a.length_squared() > 1e-6 {
+                    let t = imu.info.timestamp();
+                    let dt = g.last_imu_time.map_or(0.004, |last| (t - last).clamp(0.0, 0.1));
+                    g.last_imu_time = Some(t);
+                    let alpha = (dt / GRAVITY_TIME_CONSTANT).min(1.0) as f32;
+                    g.gravity = Some(match g.gravity {
+                        Some(prev) => prev + (a - prev) * alpha,
+                        None => a,
+                    });
+                    g.gravity_samples += 1;
+                    if g.scanning {
+                        g.scan_gravity += a;
+                        g.scan_gravity_samples += 1;
+                    }
+                }
                 g.stats.last_packet_at = Some(Instant::now());
             }
             LidarPacket::Version(v) => {
@@ -194,6 +260,8 @@ impl CaptureBuffer {
         let mut g = self.inner.lock().unwrap();
         g.scan_points = Vec::with_capacity(2_000_000);
         g.scanning = true;
+        g.scan_gravity = Vec3::ZERO;
+        g.scan_gravity_samples = 0;
     }
 
     pub fn scan_point_count(&self) -> usize {
@@ -205,10 +273,24 @@ impl CaptureBuffer {
     }
 
     /// Stops collecting and hands over the collected points.
+    /// With levelling on, the points are rotated using the mean gravity measured during the
+    /// scan (the lidar is still for a static scan, so this is the most accurate estimate).
     pub fn end_scan(&self) -> Vec<LidarPoint> {
         let mut g = self.inner.lock().unwrap();
         g.scanning = false;
-        std::mem::take(&mut g.scan_points)
+        let mut points = std::mem::take(&mut g.scan_points);
+        let rotation = if !g.level {
+            None
+        } else if g.scan_gravity_samples >= MIN_GRAVITY_SAMPLES {
+            levelling(g.scan_gravity / g.scan_gravity_samples as f32)
+        } else {
+            g.live_rotation()
+        };
+        drop(g);
+        if let Some(r) = rotation {
+            rotate(&mut points, r);
+        }
+        points
     }
 
     pub fn reset(&self) {
@@ -219,5 +301,24 @@ impl CaptureBuffer {
         g.ring_revision += 1;
         g.scanning = false;
         g.scan_points = Vec::new();
+        g.gravity = None;
+        g.gravity_samples = 0;
+        g.last_imu_time = None;
+    }
+}
+
+impl Inner {
+    fn live_rotation(&self) -> Option<Quat> {
+        if !self.level || self.gravity_samples < MIN_GRAVITY_SAMPLES {
+            return None;
+        }
+        self.gravity.and_then(levelling)
+    }
+}
+
+fn rotate(points: &mut [LidarPoint], r: Quat) {
+    for p in points {
+        let v = r * Vec3::new(p.x, p.y, p.z);
+        (p.x, p.y, p.z) = (v.x, v.y, v.z);
     }
 }
