@@ -267,6 +267,9 @@ Then:
 ./target/release/l2replay scan.l2raw --ply scan.ply
 # compare the lidar-inertial filter with the lidar-only pipeline
 ./target/release/l2replay scan.l2raw --compare
+# check the IMU stream: rate, clocks, readings at rest, and the gyro against lidar-only
+# tracking (units, axis order and sign, time offset)
+./target/release/l2replay scan.l2raw --inspect
 # find the IMU-to-point time offset that gives the sharpest walls
 ./target/release/l2replay scan.l2raw --sweep-imu-offset -10:10:2
 # replay it into the app, as if the lidar were connected (lidar IP 127.0.0.1)

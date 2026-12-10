@@ -3353,6 +3353,7 @@ dependencies = [
 name = "l2sim"
 version = "0.1.0"
 dependencies = [
+ "glam",
  "lidar-kit",
 ]
 

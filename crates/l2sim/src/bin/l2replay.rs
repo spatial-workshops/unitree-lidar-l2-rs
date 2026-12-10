@@ -5,6 +5,7 @@
 //!     l2replay scan.l2raw --ply scan.ply
 //!     l2replay scan.l2raw --compare
 //!     l2replay scan.l2raw --sweep-imu-offset -10:10:2.5
+//!     l2replay scan.l2raw --inspect      # IMU diagnostics: rate, clock, units, axes
 //!
 //! The recording should start with the lidar held still for a second, like a handheld scan.
 
@@ -20,6 +21,9 @@ const USAGE: &str = "usage: l2replay FILE.l2raw [options]
   --ply OUT.ply              write the registered cloud
   --engine lio|icp           lidar-inertial filter (default) or lidar-only ICP
   --compare                  run both engines and compare
+  --inspect                  diagnose the IMU stream: rate, timestamps, readings at rest,
+                             and the gyro checked against lidar-only tracking (units, axes,
+                             time offset)
   --imu-offset MS            shift IMU timestamps by MS milliseconds
   --sweep-imu-offset A:B:S   try IMU offsets from A to B ms in steps of S, report the sharpest
   --skip S                   ignore the first S seconds of the recording
@@ -32,6 +36,7 @@ struct Opts {
     ply: Option<PathBuf>,
     engine: String,
     compare: bool,
+    inspect: bool,
     imu_offset_ms: f64,
     sweep: Option<(f64, f64, f64)>,
     skip: f64,
@@ -52,6 +57,7 @@ fn parse() -> Opts {
         ply: None,
         engine: "lio".into(),
         compare: false,
+        inspect: false,
         imu_offset_ms: 0.0,
         sweep: None,
         skip: 0.0,
@@ -71,6 +77,7 @@ fn parse() -> Opts {
             "--ply" => o.ply = Some(val().into()),
             "--engine" => o.engine = val(),
             "--compare" => o.compare = true,
+            "--inspect" => o.inspect = true,
             "--imu-offset" => o.imu_offset_ms = num(val()),
             "--sweep-imu-offset" => {
                 let v: Vec<f64> = val().split(':').map(|x| x.parse().unwrap_or_else(|_| usage())).collect();
@@ -111,6 +118,10 @@ struct Data {
     packets: Vec<Vec<TimedPoint>>,
     imu: Vec<(usize, ImuSample)>,
     seconds: f64,
+    /// Raw IMU packets: (receive time, seq, quaternion as sent).
+    imu_raw: Vec<(f64, u32, [f32; 4])>,
+    /// Point packets: (receive time, stamp of the first sample).
+    point_stamps: Vec<(f64, f64)>,
     /// Other packet types seen: (type, count).
     other: std::collections::BTreeMap<u32, usize>,
 }
@@ -118,7 +129,14 @@ struct Data {
 fn load(o: &Opts) -> std::io::Result<Data> {
     let records = lidar_kit::recording::read_recording(&o.file)?;
     let mut framer = PacketFramer::new();
-    let mut data = Data { packets: Vec::new(), imu: Vec::new(), seconds: 0.0, other: Default::default() };
+    let mut data = Data {
+        packets: Vec::new(),
+        imu: Vec::new(),
+        seconds: 0.0,
+        imu_raw: Vec::new(),
+        point_stamps: Vec::new(),
+        other: Default::default(),
+    };
     for (t, bytes) in &records {
         if *t < o.skip || *t > o.skip + o.duration {
             continue;
@@ -127,11 +145,15 @@ fn load(o: &Opts) -> std::io::Result<Data> {
         framer.reset();
         framer.feed_with(bytes, |p| match p {
             LidarPacket::Points(pp) => {
+                data.point_stamps.push((*t, pp.info.timestamp()));
                 let mut v = Vec::with_capacity(pp.point_count());
                 pp.append_timed_points(&mut v, 0.0, 100.0);
                 data.packets.push(v);
             }
-            LidarPacket::Imu(imu) => data.imu.push((data.packets.len(), ImuSample::from(&imu))),
+            LidarPacket::Imu(imu) => {
+                data.imu_raw.push((*t, imu.info.seq, imu.quaternion));
+                data.imu.push((data.packets.len(), ImuSample::from(&imu)))
+            }
             LidarPacket::Other { packet_type, .. } => *data.other.entry(packet_type).or_default() += 1,
             LidarPacket::Version(_) => *data.other.entry(lidar_kit::protocol::packet_type::VERSION).or_default() += 1,
             LidarPacket::Ack(_) => *data.other.entry(lidar_kit::protocol::packet_type::ACK).or_default() += 1,
@@ -146,12 +168,23 @@ struct Outcome {
 }
 
 fn run(data: &Data, o: &Opts, engine: &str, imu_offset_ms: f64) -> Outcome {
-    let config = HandheldConfig {
+    run_with(data, o, engine, imu_offset_ms, |_| {})
+}
+
+fn run_with(
+    data: &Data,
+    o: &Opts,
+    engine: &str,
+    imu_offset_ms: f64,
+    adjust: impl FnOnce(&mut HandheldConfig),
+) -> Outcome {
+    let mut config = HandheldConfig {
         max_range: o.max_range,
         imu_time_offset: imu_offset_ms / 1000.0,
         use_imu: engine != "icp",
         ..Default::default()
     };
+    adjust(&mut config);
     let mut odometry = if engine == "icp" {
         HandheldOdometry::Icp(Box::new(IcpOdometry::new(config)))
     } else {
@@ -224,6 +257,10 @@ fn main() {
         );
     }
 
+    if o.inspect {
+        inspect(&data, &o);
+        return;
+    }
     if let Some((a, b, step)) = o.sweep {
         let mut best = (f32::INFINITY, 0.0);
         let mut ms = a;
@@ -258,4 +295,184 @@ fn main() {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// --inspect
+// ---------------------------------------------------------------------------
+
+fn percentile(v: &mut [f64], q: f64) -> f64 {
+    if v.is_empty() {
+        return f64::NAN;
+    }
+    v.sort_by(f64::total_cmp);
+    v[((v.len() - 1) as f64 * q).round() as usize]
+}
+
+fn inspect(data: &Data, o: &Opts) {
+    let shift = o.imu_offset_ms / 1000.0;
+    let imu: Vec<ImuSample> = data.imu.iter().map(|(_, s)| ImuSample { time: s.time + shift, ..*s }).collect();
+    if imu.is_empty() {
+        println!("no IMU samples to inspect");
+        return;
+    }
+    println!("\n== IMU timing ==");
+    let span = imu.last().unwrap().time - imu[0].time;
+    let mut dts: Vec<f64> = imu.windows(2).map(|w| w[1].time - w[0].time).collect();
+    let zero = dts.iter().filter(|d| **d == 0.0).count();
+    let back = dts.iter().filter(|d| **d < 0.0).count();
+    let big = dts.iter().filter(|d| **d > 0.02).count();
+    let seq_steps: Vec<i64> = data.imu_raw.windows(2).map(|w| w[1].1 as i64 - w[0].1 as i64).collect();
+    let seq_dup = seq_steps.iter().filter(|d| **d == 0).count();
+    let seq_gap = seq_steps.iter().filter(|d| **d > 1).count();
+    println!(
+        "{} samples over {:.2} s by timestamp = {:.0} Hz; {} received over {:.2} s of recording",
+        imu.len(),
+        span,
+        (imu.len() - 1) as f64 / span.max(1e-9),
+        imu.len(),
+        data.imu_raw.last().unwrap().0 - data.imu_raw[0].0
+    );
+    println!(
+        "timestamp steps: min {:.6} p10 {:.6} median {:.6} p90 {:.6} max {:.6} s",
+        percentile(&mut dts.clone(), 0.0),
+        percentile(&mut dts.clone(), 0.1),
+        percentile(&mut dts.clone(), 0.5),
+        percentile(&mut dts.clone(), 0.9),
+        percentile(&mut dts, 1.0)
+    );
+    println!("  {zero} repeated timestamps, {back} going backwards, {big} gaps > 20 ms");
+    println!("  sequence numbers: {seq_dup} repeated, {seq_gap} jumps (point packets share the counter)");
+    let first: Vec<String> = imu.iter().take(8).map(|s| format!("{:.6}", s.time - imu[0].time)).collect();
+    println!("  first timestamps (relative): {}", first.join(" "));
+
+    // Clock: receive time minus stamp, for IMU and for points.
+    let mut imu_lag: Vec<f64> = data.imu_raw.iter().zip(&imu).map(|(r, s)| r.0 - s.time).collect();
+    let mut pt_lag: Vec<f64> = data.point_stamps.iter().map(|(t, st)| t - st).collect();
+    let (il, pl) = (percentile(&mut imu_lag, 0.5), percentile(&mut pt_lag, 0.5));
+    println!(
+        "clocks: point stamps {:.3}–{:.3}, IMU stamps {:.3}–{:.3}; IMU stamps run {:+.1} ms relative to point stamps (by arrival)",
+        data.point_stamps.first().map_or(f64::NAN, |p| p.1),
+        data.point_stamps.last().map_or(f64::NAN, |p| p.1),
+        imu[0].time,
+        imu.last().unwrap().time,
+        (pl - il) * 1e3
+    );
+
+    println!("\n== Readings ==");
+    let still: Vec<&ImuSample> = imu.iter().filter(|s| s.time - imu[0].time < 1.0).collect();
+    let n = still.len() as f32;
+    let mg = still.iter().map(|s| s.gyro).sum::<glam::Vec3>() / n;
+    let ma = still.iter().map(|s| s.accel).sum::<glam::Vec3>() / n;
+    let sg = (still.iter().map(|s| (s.gyro - mg).length_squared()).sum::<f32>() / n).sqrt();
+    let sa = (still.iter().map(|s| (s.accel - ma).length_squared()).sum::<f32>() / n).sqrt();
+    println!("first second ({} samples): gyro mean {:.4?} spread {:.4}", still.len(), mg.to_array(), sg);
+    println!("  accel mean {:.3?} |a| {:.3} spread {:.3}", ma.to_array(), ma.length(), sa);
+    let mut gn: Vec<f64> = imu.iter().map(|s| s.gyro.length() as f64).collect();
+    let mut an: Vec<f64> = imu.iter().map(|s| s.accel.length() as f64).collect();
+    println!(
+        "whole recording: |gyro| median {:.3} p99 {:.3} max {:.3}; |accel| median {:.2} p1 {:.2} p99 {:.2} max {:.2}",
+        percentile(&mut gn.clone(), 0.5),
+        percentile(&mut gn.clone(), 0.99),
+        percentile(&mut gn, 1.0),
+        percentile(&mut an.clone(), 0.5),
+        percentile(&mut an.clone(), 0.01),
+        percentile(&mut an.clone(), 0.99),
+        percentile(&mut an, 1.0)
+    );
+    let q = data.imu_raw[0].2;
+    let qn = q.iter().map(|v| v * v).sum::<f32>().sqrt();
+    println!("  first quaternion as sent {:.4?} (norm {:.4})", q, qn);
+
+    println!("\n== Gyro vs lidar-only tracking ==");
+    // Lidar-only tracking without deskew: each pose then describes the middle of its frame.
+    let icp = run_with(data, o, "icp", 0.0, |c| c.deskew = false);
+    let half_frame = HandheldConfig::default().frame_duration / 2.0;
+    let poses: Vec<(f64, lidar_kit::odometry::Pose)> =
+        icp.odometry.poses().iter().map(|(t, p)| (t - half_frame, *p)).collect();
+    if poses.len() < 20 {
+        println!("too few frames");
+        return;
+    }
+    // Angular velocity from consecutive lidar poses, in the lidar frame.
+    let rates: Vec<(f64, f64, glam::Vec3)> = poses
+        .windows(2)
+        .filter_map(|w| {
+            let dt = w[1].0 - w[0].0;
+            (dt > 0.01).then(|| {
+                let rel = w[0].1.rotation.inverse() * w[1].1.rotation;
+                (w[0].0, w[1].0, rel.to_scaled_axis() / dt as f32)
+            })
+        })
+        .collect();
+    let mean_gyro = |a: f64, b: f64| -> Option<glam::Vec3> {
+        let i0 = imu.partition_point(|s| s.time < a);
+        let i1 = imu.partition_point(|s| s.time < b);
+        (i1 > i0).then(|| imu[i0..i1].iter().map(|s| s.gyro).sum::<glam::Vec3>() / (i1 - i0) as f32)
+    };
+    let corr = |lag: f64| -> Option<([[f64; 3]; 3], [[f64; 3]; 3], usize)> {
+        let mut pairs = Vec::new();
+        for (a, b, w) in &rates {
+            if let Some(g) = mean_gyro(a + lag, b + lag) {
+                pairs.push((g.as_dvec3(), w.as_dvec3()));
+            }
+        }
+        if pairs.len() < 20 {
+            return None;
+        }
+        let n = pairs.len() as f64;
+        let mut c = [[0.0; 3]; 3];
+        let mut slope = [[0.0; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                let (mg, mw) =
+                    (pairs.iter().map(|p| p.0[i]).sum::<f64>() / n, pairs.iter().map(|p| p.1[j]).sum::<f64>() / n);
+                let (mut sgw, mut sgg, mut sww) = (0.0f64, 0.0f64, 0.0f64);
+                for p in &pairs {
+                    let (g, w) = (p.0[i] - mg, p.1[j] - mw);
+                    sgw += g * w;
+                    sgg += g * g;
+                    sww += w * w;
+                }
+                c[i][j] = sgw / (sgg * sww).sqrt().max(1e-12);
+                // gyro = scale × lidar rate. Regress the noisier lidar rate on the gyro and
+                // invert, so lidar noise doesn't bias the scale towards zero.
+                slope[i][j] = sgg / sgw;
+            }
+        }
+        Some((c, slope, pairs.len()))
+    };
+    let mut best: Option<(f64, f64)> = None;
+    for k in -100..=100 {
+        let lag = k as f64 * 0.002;
+        if let Some((c, _, _)) = corr(lag) {
+            let score: f64 = (0..3).map(|i| c[i].iter().fold(0.0f64, |m, v| m.max(v.abs()))).sum();
+            if best.is_none_or(|b| score > b.1) {
+                best = Some((lag, score));
+            }
+        }
+    }
+    let Some((lag, _)) = best else {
+        println!("not enough overlap between gyro and lidar poses");
+        return;
+    };
+    let (c, slope, n) = corr(lag).unwrap();
+    println!(
+        "best match with the gyro shifted by {:+.0} ms ({} frame pairs): IMU stamps are {:.0} ms {}; \
+         --imu-offset {:+.0} would correct it",
+        lag * 1e3,
+        n,
+        lag.abs() * 1e3,
+        if lag >= 0.0 { "late" } else { "early" },
+        (o.imu_offset_ms - lag * 1e3)
+    );
+    println!("correlation (rows: gyro x,y,z; columns: lidar rotation x,y,z):");
+    for i in 0..3 {
+        println!("  {:+.2} {:+.2} {:+.2}", c[i][0], c[i][1], c[i][2]);
+    }
+    for (i, axis) in ["x", "y", "z"].iter().enumerate() {
+        let j = (0..3).max_by(|&a, &b| c[i][a].abs().total_cmp(&c[i][b].abs())).unwrap();
+        println!("  gyro {axis} ≈ {:+.3} × lidar {} (corr {:+.2})", slope[i][j], ["x", "y", "z"][j], c[i][j]);
+    }
+    println!("(expected for a healthy L2: identity correlation, scales ≈ +1.0, shift near 0)");
 }
