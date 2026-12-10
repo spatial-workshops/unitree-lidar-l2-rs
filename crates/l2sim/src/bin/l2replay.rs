@@ -410,7 +410,8 @@ fn inspect(data: &Data, o: &Opts) {
         let i1 = imu.partition_point(|s| s.time < b);
         (i1 > i0).then(|| imu[i0..i1].iter().map(|s| s.gyro).sum::<glam::Vec3>() / (i1 - i0) as f32)
     };
-    let corr = |lag: f64| -> Option<([[f64; 3]; 3], [[f64; 3]; 3], usize)> {
+    type M3 = [[f64; 3]; 3];
+    let corr = |lag: f64| -> Option<(M3, M3, usize)> {
         let mut pairs = Vec::new();
         for (a, b, w) in &rates {
             if let Some(g) = mean_gyro(a + lag, b + lag) {
