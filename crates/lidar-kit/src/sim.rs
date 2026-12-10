@@ -199,6 +199,9 @@ pub fn gaussian(rng: &mut SplitMix64) -> f32 {
     ((-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()) as f32
 }
 
+/// Rotation rate of the L2's scanning head (circumferential scan frequency, Hz).
+pub const HEAD_RATE_HZ: f64 = 5.55;
+
 pub struct FakeLidar {
     pub scene: Scene,
     rng: SplitMix64,
@@ -233,12 +236,15 @@ impl FakeLidar {
     /// long, seen from `pose` (sensor → world).
     pub fn point_packet(&mut self, t: f64, duration: f64, pose: impl Fn(f64) -> Pose) -> Vec<u8> {
         const N: usize = LidarPointPacket::MAX_POINTS;
-        // Each packet is one sweep in elevation (−7°…90°) at a slowly turning azimuth, with
-        // a random offset so the pattern never repeats (like the real L2).
+        // Like the real L2: each packet is one mirror sweep in elevation (−7°…90°, 216 per
+        // second) while the head turns at 5.55 Hz, so consecutive packets are ~9° apart and a
+        // 0.1 s frame covers only about half the circle. 216 / 5.55 is not a whole number,
+        // so the sweeps interleave from one turn to the next (the non-repetitive pattern).
         let angle_min = -0.12 + self.rng.next_unit() as f32 * 0.01;
         let angle_increment = (PI / 2.0 + 0.12) / N as f32;
-        self.theta = (self.theta + 2.399_963 + self.rng.next_unit() as f32 * 0.02) % (2.0 * PI);
-        let h_step = 0.0015f32;
+        let turn = (2.0 * std::f64::consts::PI * HEAD_RATE_HZ * duration) as f32;
+        self.theta = (self.theta + turn) % (2.0 * PI);
+        let h_step = turn / N as f32;
         let time_increment = (duration / N as f64) as f32;
 
         let mut ranges = [0u16; N];

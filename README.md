@@ -223,8 +223,11 @@ Choose **Mode › Handheld** in the *Scan* section, pick a maximum duration and 
 
 1. **Hold the lidar still for about 1 second** ("Hold still — calibrating…"). The app measures
    gravity, so the map comes out level with +Z up, and the gyro's bias.
-2. **Walk slowly** and keep the lidar fairly level. The map builds up live, and the sensor's path
-   is drawn in yellow. Click **Finish** when you're done.
+2. **Walk slowly** and keep the lidar **upright, dome up**. The L2 sees the hemisphere above
+   its base, so upright it sees the whole ring of walls on every sweep; on its side it sees
+   only one side of the room, and tracking is noticeably weaker (in simulation, about 3–4×
+   the trajectory error). The app shows a tip if it starts tilted more than 45°. The map
+   builds up live, and the sensor's path is drawn in yellow. Click **Finish** when you're done.
 3. Export the finished cloud and path with **Export PLY…** and **Export Trajectory CSV…**.
 
 How it works (`crates/lidar-kit/src/odometry/lio.rs`). The design follows Unitree's
@@ -245,11 +248,17 @@ pipeline: gyro-free, KISS-ICP style point-to-point ICP (`icp_odometry.rs`). **Ch
 *Device › IMU samples / s* reads about 250 before a handheld scan.** Some L2s have the IMU
 switched off in their stored work mode; turn it on under *Device › Lidar settings*.
 
-**How sharp?** In the simulated walk (`cargo run --release -p lidar-kit --example
-odometry_bench`) the filter's trajectory error is about 4 mm RMS. The walls come out about as
-thick as the simulated range noise allows (about 11 mm RMS across a wall). The old ICP pipeline
-gave 18 mm RMS and visibly fuzzier walls. With a real L2, the remaining fuzz is mostly the
-sensor's own range noise (Unitree quotes ±2 cm), which motion correction can't remove.
+**How sharp?** The benchmark (`cargo run --release -p lidar-kit --example odometry_bench`)
+simulates a walk with the L2's real scan pattern (one elevation sweep per packet, 216 per
+second, while the head turns at 5.55 Hz, so a 0.1 s frame sees only about half the circle)
+and an IMU matched to a real unit (1 kHz, with motor vibration of about 0.06 rad/s and
+0.6 m/s² per sample at rest: `IMU_HZ=1000 NOISE=l2real`). Held upright, the filter's
+trajectory error is about 7 mm RMS and walls come out as thick as the range noise allows
+(about 11.6 / 14 mm median / 90th percentile). Scan matching alone, as before, drifts by
+tens of centimetres on that scan pattern (walls 15 / 25 mm). Held on its side (`SIDEWAYS=1`),
+the filter's error is about 23 mm and walls 12.5 / 19 mm. The L2's range accuracy is
+specified as ≤2 cm, so some fuzz is the sensor itself; `l2replay --static` (below) measures
+it for your room.
 
 **Limits.** Tracking can still slip in geometrically featureless places (long blank corridors,
 open fields), where the sidebar shows *frames not registered*. There is no loop closure, so
@@ -276,6 +285,10 @@ Then:
 scripts/sim.sh --replay scan.l2raw
 ```
 
+To see how much of the fuzz is the sensor itself, record a few seconds with the lidar
+**standing still** and run `l2replay still.l2raw --static`: it measures wall thickness of the
+raw points with no tracking at all. A handheld scan of the same room can't be sharper.
+
 `l2replay --help` lists further options (`--tune key=value` for filter parameters, `--skip`,
 `--duration`, `--max-range`). The *surface thickness* it prints is the median and 90th
 percentile RMS distance of points to the best-fit plane, over flat 40 cm patches of the
@@ -289,8 +302,10 @@ The tests check the pipeline end to end:
   a stream without IMU data must fall back to lidar-only tracking, and a start on the move must
   be detected.
 - `crates/lidar-kit/examples/odometry_bench.rs` is the benchmark used to tune the filter. It
-  compares engines on the simulated walk (`ENGINES=icp,lio`), can turn individual noise sources
-  off (`NOISE=ideal`, …), and can dump the stream as a `.l2raw` file (`DUMP=walk.l2raw`).
+  compares engines on the simulated walk (`ENGINES=icp,lio`), models a real unit's IMU
+  (`IMU_HZ=1000 NOISE=l2real`) or a lidar held on its side (`SIDEWAYS=1`), can turn individual
+  noise sources off (`NOISE=ideal`, …), overrides filter settings (`LIO=key=value,…`,
+  `FRAME=seconds`), and can dump the stream as a `.l2raw` file (`DUMP=walk.l2raw`).
 
 ---
 

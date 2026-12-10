@@ -190,6 +190,9 @@ pub struct HandheldInfo {
     /// The scanner was moving when tracking started.
     #[serde(default)]
     pub started_moving: bool,
+    /// The lidar was held more than 45° from upright at the start.
+    #[serde(default)]
+    pub tilted: bool,
 }
 
 /// The last finished scan (or loaded file).

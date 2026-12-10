@@ -1000,6 +1000,13 @@ fn handheld_status(h: &HandheldInfo, no_imu: bool) -> impl IntoElement {
                 format!("{} frames could not be registered — slow down", h.frames_degraded),
             ));
         }
+        if h.tilted && !h.initializing {
+            col = col.child(status_line(
+                SECONDARY,
+                "Tip: the lidar is on its side. Holding it upright (dome up) lets it see the whole \
+                 room on every sweep, which tracks noticeably better.",
+            ));
+        }
         if h.started_moving {
             col = col.child(status_line(
                 ORANGE,

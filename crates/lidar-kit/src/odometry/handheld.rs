@@ -82,6 +82,8 @@ pub struct HandheldStatus {
     pub gyro_bias: Vec3,
     /// The sensor was moving while the filter initialized (it should be held still).
     pub started_moving: bool,
+    /// The lidar was tilted more than 45° from upright (dome up) at the start.
+    pub tilted: bool,
     pub distance_travelled: f32,
     pub map_voxels: usize,
     pub output_points: usize,
@@ -98,6 +100,7 @@ impl Default for HandheldStatus {
             last_iterations: 0,
             last_rmse: 0.0,
             started_moving: false,
+            tilted: false,
             imu_samples: 0,
             imu_in_sync: true,
             gyro_bias: Vec3::ZERO,

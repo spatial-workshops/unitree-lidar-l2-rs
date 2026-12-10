@@ -237,6 +237,8 @@ fn main() {
             "no_imu_noise" => (noise.gyro_sigma, noise.accel_sigma) = (0.0, 0.0),
             // Per-sample noise measured at rest on a real L2 (motor vibration included).
             "l2real" => (noise.gyro_sigma, noise.accel_sigma) = (0.063, 0.56),
+            "l2gyro" => noise.gyro_sigma = 0.063,
+            "l2accel" => noise.accel_sigma = 0.56,
             "" => {}
             _ => panic!("unknown NOISE option {n}"),
         }
@@ -284,15 +286,25 @@ fn main() {
 
     let which = std::env::var("ENGINES").unwrap_or_else(|_| "icp,lio".into());
     if which.contains("icp") {
+        let mut config = HandheldConfig::default();
+        config.use_imu = std::env::var_os("ICP_NO_IMU").is_none();
+        if let Some(f) = std::env::var("ICP_FRAME").ok().and_then(|v| v.parse().ok()) {
+            config.frame_duration = f;
+        }
         run("previous (gyro + point-to-point ICP)", &data, &scene, &|| {
-            HandheldOdometry::Icp(Box::new(IcpOdometry::new(HandheldConfig::default())))
+            HandheldOdometry::Icp(Box::new(IcpOdometry::new(config.clone())))
         });
         println!();
     }
     if which.contains("lio") {
         let tuning = tuning_from_env();
+        // FRAME=seconds overrides the frame duration.
+        let mut config = HandheldConfig::default();
+        if let Some(f) = std::env::var("FRAME").ok().and_then(|v| v.parse().ok()) {
+            config.frame_duration = f;
+        }
         run("lidar-inertial filter (point-to-plane)", &data, &scene, &|| {
-            HandheldOdometry::Lio(Box::new(LioOdometry::with_tuning(HandheldConfig::default(), tuning.clone())))
+            HandheldOdometry::Lio(Box::new(LioOdometry::with_tuning(config.clone(), tuning.clone())))
         });
     }
 }

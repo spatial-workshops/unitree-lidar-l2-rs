@@ -6,6 +6,7 @@
 //!     l2replay scan.l2raw --compare
 //!     l2replay scan.l2raw --sweep-imu-offset -10:10:2.5
 //!     l2replay scan.l2raw --inspect      # IMU diagnostics: rate, clock, units, axes
+//!     l2replay still.l2raw --static      # the sensor's own noise floor (lidar not moved)
 //!
 //! The recording should start with the lidar held still for a second, like a handheld scan.
 
@@ -21,6 +22,9 @@ const USAGE: &str = "usage: l2replay FILE.l2raw [options]
   --ply OUT.ply              write the registered cloud
   --engine lio|icp           lidar-inertial filter (default) or lidar-only ICP
   --compare                  run both engines and compare
+  --static                   for a recording with the lidar NOT moving: measure wall
+                             thickness of the raw points with no tracking at all, which is
+                             the sensor's own noise floor in that room
   --inspect                  diagnose the IMU stream: rate, timestamps, readings at rest,
                              and the gyro checked against lidar-only tracking (units, axes,
                              time offset)
@@ -37,6 +41,7 @@ struct Opts {
     engine: String,
     compare: bool,
     inspect: bool,
+    still: bool,
     imu_offset_ms: f64,
     sweep: Option<(f64, f64, f64)>,
     skip: f64,
@@ -58,6 +63,7 @@ fn parse() -> Opts {
         engine: "lio".into(),
         compare: false,
         inspect: false,
+        still: false,
         imu_offset_ms: 0.0,
         sweep: None,
         skip: 0.0,
@@ -78,6 +84,7 @@ fn parse() -> Opts {
             "--engine" => o.engine = val(),
             "--compare" => o.compare = true,
             "--inspect" => o.inspect = true,
+            "--static" => o.still = true,
             "--imu-offset" => o.imu_offset_ms = num(val()),
             "--sweep-imu-offset" => {
                 let v: Vec<f64> = val().split(':').map(|x| x.parse().unwrap_or_else(|_| usage())).collect();
@@ -259,6 +266,29 @@ fn main() {
 
     if o.inspect {
         inspect(&data, &o);
+        return;
+    }
+    if o.still {
+        let max2 = o.max_range * o.max_range;
+        let points: Vec<lidar_kit::LidarPoint> = data
+            .packets
+            .iter()
+            .flatten()
+            .map(|tp| tp.point)
+            .filter(|p| p.position().length_squared() <= max2)
+            .collect();
+        let th = surface_thickness(&points, 0.4);
+        println!(
+            "static (no tracking): {} points; surface thickness median {:.1} mm, p90 {:.1} mm over {} flat patches",
+            points.len(),
+            th.median * 1e3,
+            th.p90 * 1e3,
+            th.patches
+        );
+        println!(
+            "  This is the sensor's own noise in this room. A handheld scan of the same room can't be \
+             sharper than this; if it's close, the remaining fuzz is range noise, not motion."
+        );
         return;
     }
     if let Some((a, b, step)) = o.sweep {

@@ -63,12 +63,14 @@ pub struct LioTuning {
 impl Default for LioTuning {
     fn default() -> Self {
         Self {
-            scan_voxel: 0.2,
+            scan_voxel: 0.1,
             map_resolution: 0.25,
             plane_threshold: 0.1,
             lidar_sigma: 0.03,
-            gyro_cov: 0.1,
-            accel_cov: 0.1,
+            // Tuned on a simulation matched to a real L2 (1 kHz IMU with motor vibration,
+            // 5.55 Hz head rotation, held upright or on its side).
+            gyro_cov: 0.01,
+            accel_cov: 0.5,
             gyro_bias_cov: 1e-4,
             accel_bias_cov: 1e-4,
             max_iterations: 5,
@@ -341,6 +343,9 @@ impl LioOdometry {
         // (≈0.06 rad/s per sample even at rest), while hand and walking motion is slow.
         let moving = Self::window_spread(still, 0.1) > START_MOTION_THRESHOLD;
         self.status.started_moving = moving;
+        // The L2 sees the hemisphere above its base; held on its side it sees much less of
+        // the room per sweep, and tracking is weaker.
+        self.status.tilted = accel.normalize().z < std::f64::consts::FRAC_1_SQRT_2;
         let g = if moving { 9.81 } else { norm * self.accel_scale };
         self.gravity = DVec3::new(0.0, 0.0, -g);
         let rot = rotation_between(accel.as_vec3().normalize(), Vec3::Z).as_dquat();
