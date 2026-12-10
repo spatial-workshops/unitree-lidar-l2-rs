@@ -53,7 +53,7 @@ fn odometry_tracks_simulated_packet_stream() {
     let mut lidar = FakeLidar::new(7);
     lidar.clock_offset = 500.0;
     let pose = |t: f64| handheld_pose(t, 2.0);
-    let mut odometry = HandheldOdometry::new(HandheldConfig::default());
+    let mut odometry = HandheldOdometry::new(HandheldConfig { lidar_inertial: true, ..Default::default() });
     let mut framer = PacketFramer::new();
     let (rate, imu_rate, seconds) = (216.0, 250.0, 12.0);
     let (mut t_pts, mut t_imu) = (0.0f64, 0.0f64);
@@ -122,8 +122,21 @@ fn run_stream_with(
     imu_rate: f64,
     tweak: impl Fn(&mut ImuSample),
 ) -> HandheldOdometry {
+    let config = HandheldConfig { lidar_inertial: true, ..Default::default() };
+    run_stream_config(lidar, pose, start, end, imu_rate, tweak, config)
+}
+
+fn run_stream_config(
+    lidar: &mut FakeLidar,
+    pose: impl Fn(f64) -> Pose + Copy,
+    start: f64,
+    end: f64,
+    imu_rate: f64,
+    tweak: impl Fn(&mut ImuSample),
+    config: HandheldConfig,
+) -> HandheldOdometry {
     let with_imu = imu_rate > 0.0;
-    let mut odometry = HandheldOdometry::new(HandheldConfig::default());
+    let mut odometry = HandheldOdometry::new(config);
     let mut framer = PacketFramer::new();
     let rate = 216.0;
     let (mut t_pts, mut t_imu) = (start, start);
@@ -214,6 +227,56 @@ fn recovers_from_a_jolt_instead_of_running_away() {
     assert!(!status.lost);
     assert!(err < 0.1, "final position error {err} m");
     assert!(th.p90 < 0.02, "wall thickness p90 {} m", th.p90);
+}
+
+#[test]
+fn default_scan_matching_stays_in_the_room_on_a_long_sideways_walk() {
+    // The app's default: gyro-aided scan matching, which never integrates the accelerometer.
+    // A real L2's IMU (1 kHz, motor vibration), carried on its side, with a hard knock and a
+    // 10% accelerometer scale error thrown in: the scan must stay in the room.
+    let mut lidar = FakeLidar::new(13);
+    lidar.clock_offset = 300.0;
+    lidar.noise = SimNoise { gyro_sigma: 0.063, accel_sigma: 0.56, ..SimNoise::default() };
+    let pose = |t: f64| {
+        let p = walking_pose(t, 2.0);
+        Pose::new(p.rotation * glam::Quat::from_rotation_y(std::f32::consts::FRAC_PI_2), p.translation)
+    };
+    let seconds = 30.0;
+    let odometry = run_stream_config(
+        &mut lidar,
+        pose,
+        0.0,
+        seconds,
+        1000.0,
+        |s| {
+            s.accel *= 1.1;
+            if s.time >= 310.0 && s.time < 310.5 {
+                s.accel.x += 40.0;
+            }
+        },
+        HandheldConfig::default(),
+    );
+    assert!(matches!(odometry, HandheldOdometry::Icp(_)));
+    let status = odometry.status().clone();
+    let th = surface_thickness(odometry.output(), 0.4);
+    // The output's heading is arbitrary, so test against a sphere around the start: no point
+    // of the room is further than its farthest corner.
+    let room = lidar.scene.room;
+    let reach = room.lo.abs().max(room.hi.abs()).length() + 1.0;
+    let outside = odometry.output().iter().filter(|p| p.position().length() > reach).count();
+    println!(
+        "scan matching, sideways: {} frames ({} not registered), {:.2} m, thickness p90 {:.1} mm, {} of {} points outside the room",
+        status.frames_processed,
+        status.frames_degraded,
+        status.distance_travelled,
+        th.p90 * 1e3,
+        outside,
+        odometry.output().len()
+    );
+    // The true path is about 17 m; jitter in the scan matches adds a little.
+    assert!(status.distance_travelled < 30.0, "travelled {} m", status.distance_travelled);
+    assert!((outside as f64) < 0.01 * odometry.output().len() as f64);
+    assert!(th.p90 < 0.04, "wall thickness p90 {} m", th.p90);
 }
 
 #[test]

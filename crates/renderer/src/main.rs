@@ -128,7 +128,9 @@ impl App {
             Command::StartMotor => self.session.start_motor(),
             Command::StopMotor => self.session.stop_motor(),
             Command::SetWorkMode { mode } => self.session.set_work_mode(mode),
-            Command::StartScan { mode, duration, use_imu } => self.session.start_scan(mode, duration, use_imu),
+            Command::StartScan { mode, duration, use_imu, lidar_inertial } => {
+                self.session.start_scan(mode, duration, use_imu, lidar_inertial)
+            }
             Command::FinishScan => self.session.finish_scan(),
             Command::SetSource { source } => self.session.set_source(source),
             Command::Display { settings } => {

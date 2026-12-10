@@ -300,6 +300,8 @@ impl IcpOdometry {
         if dt > 0.0 {
             let new_velocity = (pose.translation - previous.translation) / dt;
             self.velocity = if ok { new_velocity } else { self.velocity * 0.5 };
+            // A hand-held lidar never moves this fast; a bad match must not start a runaway.
+            self.velocity = self.velocity.clamp_length_max(super::lio::MAX_SPEED as f32);
         }
         self.status.distance_travelled += (pose.translation - previous.translation).length();
         self.integrate(&deskewed, pose, frame_end, ok);

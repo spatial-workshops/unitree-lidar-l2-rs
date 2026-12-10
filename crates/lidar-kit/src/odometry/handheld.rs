@@ -30,8 +30,12 @@ pub struct HandheldConfig {
     pub initial_threshold: f32,
     /// Keep at most this many points in the output cloud.
     pub max_output_points: usize,
-    /// Use the gyro for prediction and deskewing (turn off to compare).
+    /// Use the IMU: the gyro for prediction and deskewing (turn off to compare).
     pub use_imu: bool,
+    /// With the IMU on, track with the lidar-inertial filter (gyro and accelerometer)
+    /// instead of gyro-aided scan matching. Off by default: on some real L2 recordings the
+    /// filter drifted far off over long scans, while scan matching stayed in the room.
+    pub lidar_inertial: bool,
     /// Deskew points within each frame.
     pub deskew: bool,
     /// Position of the lidar origin in the IMU frame (m). The L2's axes coincide; this is
@@ -54,6 +58,7 @@ impl Default for HandheldConfig {
             initial_threshold: 1.0,
             max_output_points: 40_000_000,
             use_imu: true,
+            lidar_inertial: false,
             deskew: true,
             lidar_in_imu: Vec3::new(0.007698, 0.014655, -0.00667),
             imu_time_offset: 0.0,
@@ -145,7 +150,7 @@ macro_rules! delegate {
 
 impl HandheldOdometry {
     pub fn new(config: HandheldConfig) -> Self {
-        if config.use_imu {
+        if config.use_imu && config.lidar_inertial {
             HandheldOdometry::Lio(Box::new(LioOdometry::new(config)))
         } else {
             HandheldOdometry::Icp(Box::new(IcpOdometry::new(config)))

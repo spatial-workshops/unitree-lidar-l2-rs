@@ -122,6 +122,9 @@ pub enum Command {
         mode: ScanMode,
         duration: f64,
         use_imu: bool,
+        /// Track with the lidar-inertial filter instead of gyro-aided scan matching.
+        #[serde(default)]
+        lidar_inertial: bool,
     },
     /// Stop a static scan early / finish a handheld scan.
     FinishScan,
@@ -332,7 +335,7 @@ mod tests {
     fn commands_round_trip() {
         let cmds = [
             Command::Connect { lidar_ip: "192.168.1.62".into(), lidar_port: 6101, local_port: 6201 },
-            Command::StartScan { mode: ScanMode::Handheld, duration: 60.0, use_imu: true },
+            Command::StartScan { mode: ScanMode::Handheld, duration: 60.0, use_imu: true, lidar_inertial: false },
             Command::Display { settings: DisplaySettings::default() },
             Command::OpenPly { path: "/tmp/a b.ply".into() },
             Command::LoadDemo,

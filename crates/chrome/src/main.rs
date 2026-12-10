@@ -243,7 +243,8 @@ impl Controls {
         }
         let (mode, duration, use_imu) =
             (self.prefs.scan_mode, self.prefs.scan_duration(), self.prefs.handheld_uses_imu);
-        self.send(Command::StartScan { mode, duration, use_imu });
+        let lidar_inertial = self.prefs.lidar_inertial;
+        self.send(Command::StartScan { mode, duration, use_imu, lidar_inertial });
     }
 
     fn set_scan_mode(&mut self, mode: ScanMode) {
@@ -789,6 +790,18 @@ impl Controls {
                 cx,
                 |this: &mut Self, cx| {
                     this.prefs.handheld_uses_imu = !this.prefs.handheld_uses_imu;
+                    this.prefs.save();
+                    cx.notify();
+                },
+            ));
+            body = body.child(checkbox(
+                "lidar-inertial",
+                "Lidar-inertial tracking (experimental)",
+                self.prefs.lidar_inertial && self.prefs.handheld_uses_imu,
+                busy || !self.prefs.handheld_uses_imu,
+                cx,
+                |this: &mut Self, cx| {
+                    this.prefs.lidar_inertial = !this.prefs.lidar_inertial;
                     this.prefs.save();
                     cx.notify();
                 },

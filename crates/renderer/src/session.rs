@@ -286,7 +286,7 @@ impl Session {
 
     // --- Scanning ---
 
-    pub fn start_scan(&mut self, mode: ScanMode, duration: f64, use_imu: bool) {
+    pub fn start_scan(&mut self, mode: ScanMode, duration: f64, use_imu: bool, lidar_inertial: bool) {
         if !self.is_connected() || self.scanning || self.finishing.is_some() {
             return;
         }
@@ -303,7 +303,8 @@ impl Session {
                 self.scanning = true;
             }
             ScanMode::Handheld => {
-                let config = HandheldConfig { max_range: self.max_range, use_imu, ..Default::default() };
+                let config =
+                    HandheldConfig { max_range: self.max_range, use_imu, lidar_inertial, ..Default::default() };
                 let mapper = Arc::new(HandheldMapper::new(config));
                 let tap = mapper.clone();
                 self.capture.set_tap(Some(Arc::new(move |p: &LidarPacket| tap.ingest(p))));

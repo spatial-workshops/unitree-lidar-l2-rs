@@ -18,6 +18,9 @@ pub struct Prefs {
     pub static_duration: f64,
     pub handheld_duration: f64,
     pub handheld_uses_imu: bool,
+    /// Track handheld scans with the lidar-inertial filter (experimental) instead of
+    /// gyro-aided scan matching.
+    pub lidar_inertial: bool,
     /// Work-mode options for Device › Lidar settings.
     pub lidar_wide_fov: bool,
     pub lidar_imu: bool,
@@ -40,6 +43,7 @@ impl Default for Prefs {
             static_duration: 10.0,
             handheld_duration: 60.0,
             handheld_uses_imu: true,
+            lidar_inertial: false,
             lidar_wide_fov: false,
             lidar_imu: true,
             lidar_spin_on_power_up: true,

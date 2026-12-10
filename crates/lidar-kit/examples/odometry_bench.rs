@@ -30,8 +30,42 @@ fn speed() -> f64 {
     *S.get_or_init(|| std::env::var("SPEED").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0))
 }
 
+/// CORRIDOR=1: a bare 15 x 5 x 5 m hall walked end to end and back, instead of the furnished room.
+fn corridor() -> bool {
+    static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var_os("CORRIDOR").is_some())
+}
+
+fn scene() -> Scene {
+    if !corridor() {
+        return Scene::default();
+    }
+    Scene {
+        room: lidar_kit::sim::Aabb::new([-1.5, -2.5, -1.2], [13.5, 2.5, 3.8]),
+        boxes: vec![
+            (lidar_kit::sim::Aabb::new([3.0, 2.3, -1.2], [4.0, 2.5, 0.9]), 120.0), // door recess
+            (lidar_kit::sim::Aabb::new([9.0, -2.5, -1.2], [9.6, -2.1, 3.8]), 90.0), // pilaster
+        ],
+    }
+}
+
 fn sim_pose(t: f64) -> Pose {
-    let p = walking_pose(if t > STILL { STILL + (t - STILL) * speed() } else { t }, STILL);
+    let mut p = walking_pose(if t > STILL { STILL + (t - STILL) * speed() } else { t }, STILL);
+    if corridor() {
+        // Same gait and looking around, but along the hall: 12 m out and back at ≈0.5 m/s.
+        let tau = ((t - STILL) * speed()).max(0.0);
+        let s = 0.5 * (tau - 0.75 * (1.0 - (-tau / 0.75).exp()));
+        let w = std::f64::consts::PI * s / 12.0;
+        let heading = if w.sin() >= 0.0 { 0.0 } else { std::f32::consts::PI };
+        let bob = p.translation.z;
+        p.translation = Vec3::new((6.0 * (1.0 - w.cos())) as f32, 0.3 * (0.2 * tau).sin() as f32, bob);
+        let look = 0.7 * (0.35 * tau).sin() as f32;
+        let (_, pitch, roll) = p.rotation.to_euler(glam::EulerRot::ZYX);
+        p.rotation = (Quat::from_axis_angle(Vec3::Z, heading + look)
+            * Quat::from_axis_angle(Vec3::Y, pitch)
+            * Quat::from_axis_angle(Vec3::X, roll))
+        .normalize();
+    }
     // SIDEWAYS=1: carry the lidar on its side, its −X axis pointing up (as in a real recording).
     static SIDEWAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *SIDEWAYS.get_or_init(|| std::env::var_os("SIDEWAYS").is_some()) {
@@ -54,6 +88,7 @@ struct Data {
 
 fn generate(seconds: f64, seed: u64, noise: SimNoise) -> Data {
     let mut lidar = FakeLidar::new(seed);
+    lidar.scene = scene();
     lidar.clock_offset = CLOCK;
     lidar.noise = noise;
     let pose = sim_pose;
@@ -76,6 +111,11 @@ fn generate(seconds: f64, seed: u64, noise: SimNoise) -> Data {
     let blackout = window("BLACKOUT");
     // IMU_DROP=t0:dur drops the IMU stream for a while (points keep coming).
     let imu_drop = window("IMU_DROP");
+    // ACCEL_SCALE=sx,sy,sz: per-axis accelerometer scale error (a real L2 read 10.56 m/s² at rest).
+    let accel_scale = std::env::var("ACCEL_SCALE").ok().map(|v| {
+        let f: Vec<f32> = v.split(',').map(|x| x.parse().expect("number")).collect();
+        Vec3::new(f[0], f[1], f[2])
+    });
     while t_pts < seconds {
         while t_imu <= t_pts {
             if imu_drop.is_some_and(|(a, b, _)| t_imu >= a && t_imu < b) {
@@ -89,6 +129,9 @@ fn generate(seconds: f64, seed: u64, noise: SimNoise) -> Data {
             framer.feed_with(&bytes, |p| {
                 if let LidarPacket::Imu(imu) = p {
                     let mut s = ImuSample::from(&imu);
+                    if let Some(k) = accel_scale {
+                        s.accel *= k;
+                    }
                     if let Some((a, b, m)) = knock {
                         if t_imu >= a && t_imu < b {
                             s.accel.x += m;
@@ -328,7 +371,7 @@ fn main() {
             _ => panic!("unknown NOISE option {n}"),
         }
     }
-    let scene = Scene::default();
+    let scene = scene();
 
     println!("Generating {seconds} s of walking ({STILL} s still) with L2-like noise, seed {seed}…");
     let mut data = generate(seconds, seed, noise);

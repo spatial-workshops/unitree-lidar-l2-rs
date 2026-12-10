@@ -13,10 +13,10 @@ the original:
 - connects to the L2 over Ethernet (UDP), with no ROS and no Unitree C++ SDK needed
 - shows a live preview of the incoming points
 - runs a timed **static scan** (5–60 s) while the lidar stays still
-- runs a **handheld scan** with motion correction: a lidar-inertial Kalman filter (in the
-  style of Unitree's Point-LIO / FAST-LIO2) fuses the gyro, the accelerometer and
-  point-to-plane scan matching, with per-point deskew, to build one level, sharp cloud while you
-  walk (see §4)
+- runs a **handheld scan** with motion correction: gyro-aided scan matching with per-point
+  deskew (as in the original app) builds one level cloud while you walk; an experimental
+  lidar-inertial Kalman filter (in the style of Unitree's Point-LIO / FAST-LIO2) can be turned
+  on instead (see §4)
 - shows the cloud in an orbitable 3D view with **Turbo rainbow colour** by height, distance or
   intensity, with level of detail so clouds of tens of millions of points stay interactive
 - exports scans to binary **PLY** (CloudCompare, MeshLab, Open3D and Blender can open it) and
@@ -260,6 +260,16 @@ afford more; turn it off to always draw every point.
 
 Choose **Mode › Handheld** in the *Scan* section, pick a maximum duration and click **Start Scan**.
 
+**Which tracker.** By default the app tracks with **gyro-aided scan matching**
+(`icp_odometry.rs`, ported from the original app): the gyro predicts and deskews each 0.1 s
+frame's rotation, and KISS-ICP-style point-to-point ICP against a local voxel map finds the
+pose. It never integrates the accelerometer, so it can't build up a false speed, and its speed
+is capped at 3 m/s. **Lidar-inertial tracking (experimental)**, under *Use IMU*, switches to
+the Kalman filter described below. It is sharper in simulation, but on real long scans (a
+15 m hall, the lidar held on its side) it drifted far outside the room, so it is off until
+that is understood. If you try it, record the raw data (*Files › Record Raw Data*) so a
+failing scan can be replayed with `l2replay --compare`.
+
 1. **Hold the lidar still for about 1 second** ("Hold still — calibrating…"). The app measures
    gravity, so the map comes out level with +Z up, and the gyro's bias.
 2. **Walk slowly** and keep the lidar **upright, dome up**. The L2 sees the hemisphere above
@@ -269,7 +279,7 @@ Choose **Mode › Handheld** in the *Scan* section, pick a maximum duration and 
    builds up live, and the sensor's path is drawn in yellow. Click **Finish** when you're done.
 3. Export the finished cloud and path with **Export PLY…** and **Export Trajectory CSV…**.
 
-How it works (`crates/lidar-kit/src/odometry/lio.rs`). The design follows Unitree's
+How the lidar-inertial filter works (`crates/lidar-kit/src/odometry/lio.rs`). The design follows Unitree's
 [point_lio_unilidar](https://github.com/unitreerobotics/point_lio_unilidar) and FAST-LIO2:
 
 | Step | What happens |
@@ -282,8 +292,7 @@ How it works (`crates/lidar-kit/src/odometry/lio.rs`). The design follows Unitre
 | Extrinsics | The L2's IMU-to-lidar offset (7.7, 14.7, −6.7 mm) is built in, so rotation doesn't show up as a false translation. |
 | Mapping | Registered frames go into a voxel map (for matching) and the full-resolution output cloud. A worker thread (`mapper.rs`) does this off the UI path and publishes previews. |
 
-Turning off *Use IMU* (or a lidar that sends no IMU data) switches to the previous lidar-only
-pipeline: gyro-free, KISS-ICP style point-to-point ICP (`icp_odometry.rs`). **Check that
+Turning off *Use IMU* (or a lidar that sends no IMU data) runs scan matching without the gyro. **Check that
 *Device › IMU samples / s* reads about 250 before a handheld scan.** Some L2s have the IMU
 switched off in their stored work mode; turn it on under *Device › Lidar settings*.
 
@@ -303,7 +312,7 @@ it for your room.
 open fields), where the sidebar shows *frames not registered*. There is no loop closure, so
 expect slow drift on long walks.
 
-**Tracking lost.** A knock, a jolt or a glitch in the accelerometer can throw the speed estimate
+**Tracking lost (lidar-inertial filter).** A knock, a jolt or a glitch in the accelerometer can throw the speed estimate
 off; the filter then leaves the map and, left alone, coasts off in a straight line at that
 speed, smearing copies of the scan far outside the room. The filter now treats a speed above
 3 m/s, or a frame that cannot be matched, as *tracking lost*: it goes back to the last pose
@@ -323,7 +332,8 @@ Then:
 ```bash
 # reprocess offline: frame count, travelled distance and a wall-sharpness figure
 ./target/release/l2replay scan.l2raw --ply scan.ply
-# compare the lidar-inertial filter with the lidar-only pipeline
+# compare lidar-only ICP, gyro + ICP (the app's default) and the lidar-inertial filter
+# (--engine gyro|lio|icp picks one)
 ./target/release/l2replay scan.l2raw --compare
 # check the IMU stream: rate, clocks, readings at rest, and the gyro against lidar-only
 # tracking (units, axis order and sign, time offset)
@@ -351,14 +361,17 @@ The tests check the pipeline end to end:
   with a biased gyro, and checks the recovered path and the map sharpness.
 - `crates/lidar-kit/tests/sim.rs` sends `l2sim`'s encoded packets through the framer, decoder
   and odometry: a noisy simulated walk must keep walls under 16 mm thick (90th percentile),
-  a stream without IMU data must fall back to lidar-only tracking, a start on the move must
+  the default tracker must stay in the room on a 30 s sideways walk with a knock and a 10 %
+  accelerometer scale error, a stream without IMU data must fall back to lidar-only tracking, a start on the move must
   be detected, and a half-second accelerometer jolt must not make the scan run away.
 - `crates/lidar-kit/examples/odometry_bench.rs` is the benchmark used to tune the filter. It
   compares engines on the simulated walk (`ENGINES=icp,lio`), models a real unit's IMU
   (`IMU_HZ=1000 NOISE=l2real`) or a lidar held on its side (`SIDEWAYS=1`), can turn individual
   noise sources off (`NOISE=ideal`, …), overrides filter settings (`LIO=key=value,…`,
   `FRAME=seconds`), scores the clean-up filters against the true surfaces
-  (`FILTERS=all,voxel` or `FILTERS=strays,close,smooth=0.05,voxel=0.02`), injects faults
+  (`FILTERS=all,voxel` or `FILTERS=strays,close,smooth=0.05,voxel=0.02`), can walk a bare
+  15 × 5 × 5 m hall instead of the furnished room (`CORRIDOR=1`), add an accelerometer scale
+  error (`ACCEL_SCALE=1.08,1,1`), injects faults
   (`KNOCK=t0:seconds:m/s²` adds an accelerometer jolt, `BLACKOUT=t0:seconds` blinds the lidar,
   `IMU_DROP=t0:seconds` cuts the IMU stream), and can dump the
   stream as a `.l2raw` file (`DUMP=walk.l2raw`).

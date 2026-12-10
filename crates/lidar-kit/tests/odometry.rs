@@ -13,7 +13,7 @@ fn tracks_simulated_handheld_motion() {
     let data = sim.generate(6.0, 64_000.0);
 
     let start = Instant::now();
-    let mut odometry = HandheldOdometry::new(HandheldConfig::default());
+    let mut odometry = HandheldOdometry::new(HandheldConfig { lidar_inertial: true, ..Default::default() });
     feed(&mut odometry, &data);
     odometry.flush();
     let elapsed = start.elapsed().as_secs_f64();
@@ -40,11 +40,11 @@ fn deskew_improves_map_sharpness() {
     let sim = HandheldSimulator::new();
     let data = sim.generate(4.0, 30_000.0);
 
-    let mut naive = HandheldOdometry::new(HandheldConfig { deskew: false, ..Default::default() });
+    let mut naive = HandheldOdometry::new(HandheldConfig { deskew: false, lidar_inertial: true, ..Default::default() });
     feed(&mut naive, &data);
     naive.flush();
 
-    let mut full = HandheldOdometry::new(HandheldConfig::default());
+    let mut full = HandheldOdometry::new(HandheldConfig { lidar_inertial: true, ..Default::default() });
     feed(&mut full, &data);
     full.flush();
 

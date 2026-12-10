@@ -23,8 +23,10 @@ use std::time::{Duration, Instant, SystemTime};
 const USAGE: &str = "usage: l2replay FILE.l2raw [options]
 
   --ply OUT.ply              write the registered cloud
-  --engine lio|icp           lidar-inertial filter (default) or lidar-only ICP
-  --compare                  run both engines and compare
+  --engine gyro|lio|icp      gyro-aided scan matching (default, as in the app),
+                             the lidar-inertial filter (the app's experimental option),
+                             or lidar-only scan matching (IMU ignored)
+  --compare                  run all three and compare
   --static                   for a recording with the lidar NOT moving: measure wall
                              thickness of the raw points with no tracking at all, which is
                              the sensor's own noise floor in that room
@@ -69,7 +71,7 @@ fn parse() -> Opts {
     let mut o = Opts {
         file: PathBuf::new(),
         ply: None,
-        engine: "lio".into(),
+        engine: "gyro".into(),
         compare: false,
         inspect: false,
         still: false,
@@ -91,7 +93,12 @@ fn parse() -> Opts {
                 std::process::exit(0)
             }
             "--ply" => o.ply = Some(val().into()),
-            "--engine" => o.engine = val(),
+            "--engine" => {
+                o.engine = val();
+                if !["gyro", "lio", "icp"].contains(&o.engine.as_str()) {
+                    usage()
+                }
+            }
             "--compare" => o.compare = true,
             "--inspect" => o.inspect = true,
             "--static" => o.still = true,
@@ -205,10 +212,11 @@ fn run_with(
         max_range: o.max_range,
         imu_time_offset: imu_offset_ms / 1000.0,
         use_imu: engine != "icp",
+        lidar_inertial: engine == "lio",
         ..Default::default()
     };
     adjust(&mut config);
-    let mut odometry = if engine == "icp" {
+    let mut odometry = if engine != "lio" {
         HandheldOdometry::Icp(Box::new(IcpOdometry::new(config)))
     } else {
         HandheldOdometry::Lio(Box::new(LioOdometry::with_tuning(config, o.tuning.clone())))
@@ -315,7 +323,7 @@ fn main() {
         let mut best = (f32::INFINITY, 0.0);
         let mut ms = a;
         while ms <= b + 1e-9 {
-            let out = run(&data, &o, "lio", ms);
+            let out = run(&data, &o, if o.engine == "icp" { "gyro" } else { &o.engine }, ms);
             let m = report(&format!("IMU offset {ms:+.1} ms"), &out);
             if m < best.0 {
                 best = (m, ms);
@@ -326,10 +334,14 @@ fn main() {
         return;
     }
 
-    let engines: Vec<&str> = if o.compare { vec!["icp", "lio"] } else { vec![o.engine.as_str()] };
+    let engines: Vec<&str> = if o.compare { vec!["icp", "gyro", "lio"] } else { vec![o.engine.as_str()] };
     let mut last = None;
     for engine in engines {
-        let name = if engine == "icp" { "lidar-only ICP" } else { "lidar-inertial filter" };
+        let name = match engine {
+            "icp" => "lidar-only ICP",
+            "gyro" => "gyro + ICP (default)",
+            _ => "lidar-inertial filter",
+        };
         let out = run(&data, &o, engine, o.imu_offset_ms);
         report(name, &out);
         last = Some(out);
