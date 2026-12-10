@@ -6,6 +6,7 @@
 
 use lidar_kit::protocol::{packet_type, HEADER_MAGIC, HEADER_SIZE};
 use lidar_kit::sim::{walking_pose, FakeLidar, SimNoise};
+use lidar_kit::WorkMode;
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,7 @@ struct Args {
     rate: f64,
     replay: Option<std::path::PathBuf>,
     looped: bool,
+    work_mode: u32,
 }
 
 fn usage() -> ! {
@@ -25,7 +27,8 @@ fn usage() -> ! {
          \n\
          --handheld   walk the virtual sensor around the room (after --still seconds, default 3)\n\
          --replay F   stream a raw recording (.l2raw) instead of simulating; --loop repeats it\n\
-         --rate       point packets per second (default 216, like the real L2)"
+         --rate       point packets per second (default 216, like the real L2)\n\
+         --work-mode N  starting work mode bits (default 0); 4 = IMU off, 16 = standby on power-up"
     );
     std::process::exit(2)
 }
@@ -39,6 +42,7 @@ fn parse_args() -> Args {
         rate: 216.0,
         replay: None,
         looped: false,
+        work_mode: 0,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -51,6 +55,7 @@ fn parse_args() -> Args {
             "--rate" => a.rate = val().parse().unwrap_or_else(|_| usage()),
             "--replay" => a.replay = Some(val().into()),
             "--loop" => a.looped = true,
+            "--work-mode" => a.work_mode = val().parse().unwrap_or_else(|_| usage()),
             _ => usage(),
         }
     }
@@ -76,7 +81,12 @@ fn main() -> std::io::Result<()> {
     // L2-like range noise and a realistic IMU (noise, biases, off-centre mounting).
     lidar.noise = SimNoise::default();
     let start = Instant::now();
-    let mut motor_since: Option<f64> = Some(0.0); // the real L2 spins on power-up
+    // Work mode as stored on the "lidar"; a new one takes effect at the next reset.
+    let mut mode = WorkMode(args.work_mode);
+    let mut pending_mode = mode;
+    eprintln!("l2sim: work mode {} ({})", mode.0, mode.describe());
+    // The real L2 spins on power-up unless its work mode says standby.
+    let mut motor_since: Option<f64> = mode.spin_on_power_up().then_some(0.0);
     let packet_dt = 1.0 / args.rate;
     let mut next_points = 0.0f64;
     let mut next_imu = 0.0f64;
@@ -89,6 +99,10 @@ fn main() -> std::io::Result<()> {
         match socket.recv_from(&mut buf) {
             Ok((n, from)) => {
                 if let Some((ptype, cmd, value)) = parse_command(&buf[..n]) {
+                    if ptype == packet_type::WORK_MODE_CONFIG {
+                        pending_mode = WorkMode(cmd);
+                        eprintln!("l2sim: work mode {} stored ({}), applies after reset", cmd, pending_mode.describe());
+                    }
                     if ptype == packet_type::USER_COMMAND {
                         let now = start.elapsed().as_secs_f64();
                         match (cmd, value) {
@@ -103,6 +117,12 @@ fn main() -> std::io::Result<()> {
                             (3, _) => {
                                 socket.send_to(&lidar.version_packet(), from)?;
                             }
+                            (1, _) => {
+                                // Reboot: silent for 2 s, then start in the stored mode.
+                                mode = pending_mode;
+                                eprintln!("l2sim: reset, restarting in work mode {} ({})", mode.0, mode.describe());
+                                motor_since = mode.spin_on_power_up().then_some(now + 2.0);
+                            }
                             _ => {}
                         }
                         socket.send_to(&FakeLidar::ack_packet(cmd, value), from)?;
@@ -114,7 +134,7 @@ fn main() -> std::io::Result<()> {
         }
 
         let now = start.elapsed().as_secs_f64();
-        let Some(since) = motor_since else {
+        let Some(since) = motor_since.filter(|&s| s <= now) else {
             next_points = now;
             next_imu = now;
             continue;
@@ -124,8 +144,10 @@ fn main() -> std::io::Result<()> {
             move |t: f64| if handheld { walking_pose(t - since, still) } else { walking_pose(0.0, f64::INFINITY) };
 
         while next_imu <= now {
-            let pkt = lidar.imu_packet(next_imu, pose);
-            let _ = socket.send_to(&pkt, args.host);
+            if mode.imu() {
+                let pkt = lidar.imu_packet(next_imu, pose);
+                let _ = socket.send_to(&pkt, args.host);
+            }
             next_imu += 1.0 / 250.0;
         }
         while next_points <= now {

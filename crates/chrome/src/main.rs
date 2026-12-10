@@ -18,7 +18,7 @@ use gpui::{
     SharedString, Window, WindowBounds, WindowOptions,
 };
 use l2_ipc::{Command, ConnectionState, DisplaySettings, DisplaySource, EngineState, Event, HandheldInfo, ScanMode};
-use lidar_kit::ColorField;
+use lidar_kit::{ColorField, WorkMode};
 use prefs::Prefs;
 use renderer_process::{Incoming, RendererProcess};
 use std::cell::Cell;
@@ -609,7 +609,9 @@ impl Controls {
 
     fn device_section(&self, cx: &Context<Self>) -> impl IntoElement {
         let d = &self.engine.device;
+        let p = &self.prefs;
         let live = self.is_connected();
+        let scanning = self.engine.scanning || self.engine.finishing;
         let dash = || "—".to_string();
         section("Device").child(
             card()
@@ -626,8 +628,16 @@ impl Controls {
                     c.child(labeled("IMU temperature", value_text(format!("{t:.1} °C"))))
                 })
                 .when_some(d.dirty_index, |c, v| c.child(labeled("Dirty index", value_text(format!("{v:.3}")))))
+                .child(labeled("IMU samples / s", value_text(if live { d.imu_per_second.to_string() } else { dash() })))
                 .when_some(d.acceleration, |c, a| {
                     c.child(labeled("Accel (m/s²)", value_text(format!("{:.2}, {:.2}, {:.2}", a[0], a[1], a[2]))))
+                })
+                .when(live && d.imu_missing, |c| {
+                    c.child(status_line(
+                        ORANGE,
+                        "No IMU data: the lidar's IMU is switched off, so handheld scans can only use \
+                         lidar-only tracking. Tick Send IMU data below and click Apply to Lidar.",
+                    ))
                 })
                 .child(
                     div()
@@ -639,7 +649,53 @@ impl Controls {
                         .child(button("stop-motor", "Stop motor", ButtonStyle::Normal, !live, cx, |this, _, _| {
                             this.send(Command::StopMotor)
                         })),
-                ),
+                )
+                .child(divider())
+                .child(caption("Lidar settings (stored on the lidar; applying restarts it)"))
+                .child(checkbox("wm-imu", "Send IMU data", p.lidar_imu, false, cx, |this: &mut Self, cx| {
+                    this.prefs.lidar_imu = !this.prefs.lidar_imu;
+                    this.prefs.save();
+                    cx.notify();
+                }))
+                .child(checkbox(
+                    "wm-fov",
+                    "Wide field of view (192°)",
+                    p.lidar_wide_fov,
+                    false,
+                    cx,
+                    |this: &mut Self, cx| {
+                        this.prefs.lidar_wide_fov = !this.prefs.lidar_wide_fov;
+                        this.prefs.save();
+                        cx.notify();
+                    },
+                ))
+                .child(checkbox(
+                    "wm-spin",
+                    "Spin up on power-on",
+                    p.lidar_spin_on_power_up,
+                    false,
+                    cx,
+                    |this: &mut Self, cx| {
+                        this.prefs.lidar_spin_on_power_up = !this.prefs.lidar_spin_on_power_up;
+                        this.prefs.save();
+                        cx.notify();
+                    },
+                ))
+                .child(div().flex().child(button(
+                    "wm-apply",
+                    "Apply to Lidar",
+                    ButtonStyle::Normal,
+                    !live || scanning,
+                    cx,
+                    |this, _, _| {
+                        let mode = WorkMode::new(
+                            this.prefs.lidar_wide_fov,
+                            this.prefs.lidar_imu,
+                            this.prefs.lidar_spin_on_power_up,
+                        );
+                        this.send(Command::SetWorkMode { mode: mode.0 })
+                    },
+                ))),
         )
     }
 
@@ -681,7 +737,7 @@ impl Controls {
         if mode == ScanMode::Handheld {
             body = body.child(checkbox(
                 "use-imu",
-                "Use IMU for motion correction (recommended)",
+                "Use IMU (recommended)",
                 self.prefs.handheld_uses_imu,
                 busy,
                 cx,
@@ -704,7 +760,7 @@ impl Controls {
                         .child(progress_bar(e.scan_progress)),
                 )
                 .when_some(e.handheld.as_ref().filter(|_| e.scan_mode == ScanMode::Handheld), |b, h| {
-                    b.child(handheld_status(h))
+                    b.child(handheld_status(h, e.device.imu_missing))
                 })
                 .child(button(
                     "finish",
@@ -924,7 +980,7 @@ impl Controls {
     }
 }
 
-fn handheld_status(h: &HandheldInfo) -> impl IntoElement {
+fn handheld_status(h: &HandheldInfo, no_imu: bool) -> impl IntoElement {
     let mut col = div().flex().flex_col().gap_0p5();
     if h.initializing {
         col = col.child(status_line(ORANGE, "✋ Hold still — calibrating…"));
@@ -951,8 +1007,14 @@ fn handheld_status(h: &HandheldInfo) -> impl IntoElement {
             ));
         }
         if !h.imu_in_sync {
-            col =
-                col.child(status_line(ORANGE, "IMU timestamps don't match the point data; using lidar-only tracking"));
+            col = col.child(status_line(
+                ORANGE,
+                if no_imu {
+                    "The lidar sends no IMU data; using lidar-only tracking (see Device › Lidar settings)"
+                } else {
+                    "IMU timestamps don't match the point data; using lidar-only tracking"
+                },
+            ));
         }
     }
     col

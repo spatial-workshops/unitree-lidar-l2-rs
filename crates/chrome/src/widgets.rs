@@ -208,9 +208,9 @@ pub fn busy_bar() -> Div {
         .child(div().h_full().w(relative(0.35)).ml(relative(0.32)).rounded_full().bg(color(ACCENT)).opacity(0.7))
 }
 
-/// A coloured line of status text (e.g. "Hold still — calibrating…").
+/// A coloured line of status text (e.g. "Hold still — calibrating…"); long text wraps.
 pub fn status_line(hex: u32, text: impl Into<SharedString>) -> Div {
-    div().flex().items_center().gap_1p5().text_xs().text_color(color(hex)).child(text.into())
+    div().text_xs().text_color(color(hex)).child(text.into())
 }
 
 pub fn banner(hex: u32, children: impl IntoIterator<Item = AnyElement>) -> Div {

@@ -28,5 +28,5 @@ pub use connection::{ConnectionConfig, ConnectionError, LidarUdpConnection};
 pub use framer::PacketFramer;
 pub use protocol::{
     LidarAckPacket, LidarCalibration, LidarDataInfo, LidarImuPacket, LidarInsideState, LidarPacket, LidarPointPacket,
-    LidarVersionPacket,
+    LidarVersionPacket, WorkMode,
 };

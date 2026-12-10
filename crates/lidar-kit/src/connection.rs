@@ -140,6 +140,16 @@ impl LidarUdpConnection {
     pub fn request_version(&self) -> bool {
         self.send(&protocol::version_request_packet())
     }
+    /// Writes the work mode and then resets the lidar so it takes effect (as Unitree's
+    /// examples do). Blocks for about 1 s between the two. The lidar restarts and data
+    /// pauses for a few seconds.
+    pub fn set_work_mode(&self, mode: protocol::WorkMode) -> bool {
+        let mut serial_free = mode;
+        serial_free.0 &= !protocol::WorkMode::SERIAL;
+        let ok = self.send(&protocol::work_mode_packet(serial_free));
+        std::thread::sleep(std::time::Duration::from_millis(1000));
+        ok && self.send(&protocol::reset_packet())
+    }
 }
 
 impl Drop for LidarUdpConnection {

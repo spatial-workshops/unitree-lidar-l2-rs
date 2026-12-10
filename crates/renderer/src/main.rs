@@ -126,6 +126,7 @@ impl App {
             Command::Disconnect => self.session.disconnect(),
             Command::StartMotor => self.session.start_motor(),
             Command::StopMotor => self.session.stop_motor(),
+            Command::SetWorkMode { mode } => self.session.set_work_mode(mode),
             Command::StartScan { mode, duration, use_imu } => self.session.start_scan(mode, duration, use_imu),
             Command::FinishScan => self.session.finish_scan(),
             Command::SetSource { source } => self.session.set_source(source),

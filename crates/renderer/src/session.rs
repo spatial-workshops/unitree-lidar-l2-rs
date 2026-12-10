@@ -10,7 +10,9 @@ use l2_ipc::{
 };
 use lidar_kit::odometry::{HandheldConfig, HandheldMapper, HandheldPhase, HandheldStatus, MapperResult};
 use lidar_kit::recording::RawRecorder;
-use lidar_kit::{demo, ply, CaptureBuffer, ConnectionConfig, LidarPacket, LidarPoint, LidarUdpConnection, PointCloud};
+use lidar_kit::{
+    demo, ply, CaptureBuffer, ConnectionConfig, LidarPacket, LidarPoint, LidarUdpConnection, PointCloud, WorkMode,
+};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -45,7 +47,9 @@ pub struct Session {
     connected_at: Instant,
     last_nudge: Instant,
     last_slow_update: Option<Instant>,
-    last_rate_sample: Option<(Instant, usize, usize)>,
+    last_rate_sample: Option<(Instant, usize, usize, usize)>,
+    /// A work mode was written; the reset that applies it is due at this time.
+    pending_reset: Option<Instant>,
 
     // Scanning.
     scanning: bool,
@@ -100,6 +104,7 @@ impl Session {
             last_nudge: now,
             last_slow_update: None,
             last_rate_sample: None,
+            pending_reset: None,
             scanning: false,
             scan_mode: ScanMode::Static,
             scan_duration: 10.0,
@@ -220,6 +225,9 @@ impl Session {
         }
         self.device.packets_per_second = 0;
         self.device.points_per_second = 0;
+        self.device.imu_per_second = 0;
+        self.device.imu_missing = false;
+        self.pending_reset = None;
         self.show_no_data_hint = false;
     }
 
@@ -233,6 +241,21 @@ impl Session {
         if let Some(c) = &self.connection {
             c.stop_rotation();
         }
+    }
+
+    /// Writes the work mode now and resets the lidar a second later (see `tick`), as
+    /// Unitree's SDK examples do.
+    pub fn set_work_mode(&mut self, mode: u32) {
+        let mode = WorkMode(mode & !WorkMode::SERIAL);
+        let Some(c) = &self.connection else { return };
+        if self.scanning {
+            self.notice("Finish the scan before changing lidar settings");
+            return;
+        }
+        c.send(&lidar_kit::protocol::work_mode_packet(mode));
+        self.pending_reset = Some(Instant::now() + Duration::from_secs(1));
+        log::info!("work mode {} ({}) written; resetting the lidar", mode.0, mode.describe());
+        self.notice(format!("Lidar settings saved ({}); the lidar is restarting…", mode.describe()));
     }
 
     // --- Scanning ---
@@ -517,6 +540,17 @@ impl Session {
             return;
         }
         let now = Instant::now();
+        if self.pending_reset.is_some_and(|t| now >= t) {
+            self.pending_reset = None;
+            if let Some(c) = &self.connection {
+                c.send(&lidar_kit::protocol::reset_packet());
+            }
+            // Treat the restart like a fresh connection.
+            self.connected_at = now;
+            self.last_nudge = now;
+            self.last_rate_sample = None;
+            self.device.imu_missing = false;
+        }
         let slow = self.last_slow_update.is_none_or(|t| now - t >= Duration::from_millis(500));
         if slow {
             self.last_slow_update = Some(now);
@@ -563,15 +597,20 @@ impl Session {
         let s = self.capture.snapshot_stats();
         let packets = s.point_packets + s.imu_packets + s.other_packets;
         match self.last_rate_sample {
-            Some((t, p, n)) => {
+            Some((t, p, n, i)) => {
                 let dt = (now - t).as_secs_f64();
                 if dt >= 1.0 {
                     self.device.packets_per_second = ((packets - p) as f64 / dt).round() as u32;
                     self.device.points_per_second = ((s.points_received - n) as f64 / dt).round() as u32;
-                    self.last_rate_sample = Some((now, packets, s.points_received));
+                    self.device.imu_per_second = ((s.imu_packets - i) as f64 / dt).round() as u32;
+                    self.last_rate_sample = Some((now, packets, s.points_received, s.imu_packets));
+                    self.device.imu_missing = self.connection_state == ConnectionState::Streaming
+                        && now - self.connected_at > Duration::from_secs(3)
+                        && self.device.points_per_second > 0
+                        && self.device.imu_per_second == 0;
                 }
             }
-            None => self.last_rate_sample = Some((now, packets, s.points_received)),
+            None => self.last_rate_sample = Some((now, packets, s.points_received, s.imu_packets)),
         }
         let round = |v: f32, step: f32| (v / step).round() * step;
         self.device.firmware = s.version.map(|v| format!("{} (hw {})", v.software_string(), v.hardware_string()));

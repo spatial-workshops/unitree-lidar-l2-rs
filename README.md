@@ -86,7 +86,9 @@ The lidar **sends its data to 192.168.1.2:6201**, so your Ethernet adapter must 
    ```
    It prints one line per second, `[  1s] datagrams … point pkts … imu pkts … points …`. Expect
    about 216 point packets (≈ 64 k points) and 250 IMU packets per second, plus a few sample
-   XYZ points.
+   XYZ points. If `imu pkts` stays at 0, the IMU is switched off in the lidar's stored work
+   mode. Handheld scans need it, so turn it back on with `scripts/probe.sh --work-mode 0` (the
+   factory setting) or with *Device › Lidar settings* in the app (see §3).
 5. **Allow network access.**
    - macOS asks whether the app (or Terminal, for `l2probe`) may access devices on your local
      network. Click **Allow**. If you missed the prompt, turn it on in *System Settings › Privacy
@@ -136,7 +138,7 @@ scripts/run.sh
 | `scripts/build.sh [release\|debug]` | `cargo build` of every binary. On macOS it also assembles and ad‑hoc signs `build/L2Viewer.app`; on Linux it copies the binaries to `build/` |
 | `scripts/run.sh [--no-build] [--sim [--handheld]]` | Builds, then runs the viewer in the foreground (logs appear in the terminal). `--sim` also starts the fake lidar |
 | `scripts/probe.sh [args]` | Command-line connection test (`--help` for options) |
-| `scripts/sim.sh [--handheld \| --replay FILE.l2raw [--loop]]` | Runs the fake lidar on 127.0.0.1, optionally replaying a recording |
+| `scripts/sim.sh [--handheld \| --replay FILE.l2raw [--loop]] [--work-mode N]` | Runs the fake lidar on 127.0.0.1, optionally replaying a recording. `--work-mode 4` starts it with the IMU off, like a misconfigured L2 |
 | `scripts/test.sh` | Runs all tests in release mode (the odometry simulations are slow in debug) |
 | `scripts/clean.sh` | Deletes `target/` and `build/` |
 
@@ -176,8 +178,12 @@ on the right. Closing the controls window quits the app. If you close the 3D win
 
 1. Click **Connect** in the *Connection* section. The defaults match the factory settings, and
    any changes you make are remembered. The status dot turns green ("Streaming") and the live
-   preview fills in. *Device* shows the firmware version, packet and point rates, and APD
+   preview fills in. *Device* shows the firmware version, packet, point and IMU rates, and APD
    temperature. **Start motor / Stop motor** wakes the lidar from standby or parks it.
+   *Lidar settings* writes the lidar's stored work mode: **Send IMU data** (needed for
+   handheld scans), **Wide field of view (192°)** and **Spin up on power-on**. Click **Apply
+   to Lidar** to save them; the lidar restarts, and data pauses for a few seconds. If the lidar
+   is streaming points without IMU data, *Device* says so in orange.
 2. Put the lidar somewhere stable, choose a **Duration** and click **Start Scan** (⇧⌘S /
    Shift+Ctrl+S). The L2 has a non‑repetitive scan pattern, so a longer scan gives a denser cloud
    (about 64 k points/s, so a 10 s scan is about 640 k points).
@@ -235,7 +241,9 @@ How it works (`crates/lidar-kit/src/odometry/lio.rs`). The design follows Unitre
 | Mapping | Registered frames go into a voxel map (for matching) and the full-resolution output cloud. A worker thread (`mapper.rs`) does this off the UI path and publishes previews. |
 
 Turning off *Use IMU* (or a lidar that sends no IMU data) switches to the previous lidar-only
-pipeline: gyro-free, KISS-ICP style point-to-point ICP (`icp_odometry.rs`).
+pipeline: gyro-free, KISS-ICP style point-to-point ICP (`icp_odometry.rs`). **Check that
+*Device › IMU samples / s* reads about 250 before a handheld scan.** Some L2s have the IMU
+switched off in their stored work mode; turn it on under *Device › Lidar settings*.
 
 **How sharp?** In the simulated walk (`cargo run --release -p lidar-kit --example
 odometry_bench`) the filter's trajectory error is about 4 mm RMS. The walls come out about as
@@ -415,6 +423,7 @@ Beyond replacing the demo UI with the L2 app, these template issues were fixed:
 | `cannot bind UDP port 6201` | Another program is already using the port: a second viewer, `l2probe`, `l2sim`'s viewer, or Unitree's tools. Quit it and retry. |
 | Your home/office network is also `192.168.1.x` | Turn Wi‑Fi off while you use the lidar, or use Unilidar 2 to change the lidar's IP to another subnet (for example lidar `192.168.123.62`, host `192.168.123.2`). Then give your computer the new host IP and enter the new lidar IP in the sidebar. |
 | Lidar isn't spinning but is powered | It may have been left in standby. Click **Start motor**, or run `scripts/probe.sh --start`. |
+| *IMU samples / s* is 0, or `l2replay` reports "0 IMU samples" | The lidar's IMU is switched off in its work mode, and handheld scans fall back to lidar-only tracking. Tick **Send IMU data** under *Device › Lidar settings* and click **Apply to Lidar**, or run `scripts/probe.sh --work-mode 0`. |
 | Cloud looks sparse | Scan for longer. The pattern fills in over time. |
 | "Renderer not found" | The controls window looks for `l2-viewer-renderer` next to its own binary. Build the whole workspace, or set `L2_VIEWER_RENDERER=/path/to/l2-viewer-renderer`. |
 | Linux: renderer fails with no adapter | Install a Vulkan driver (`vulkaninfo --summary` should list your GPU). As a fallback, run with `WGPU_BACKEND=gl`. |
@@ -436,5 +445,5 @@ Beyond replacing the demo UI with the L2 app, these template issues were fixed:
 - Loop closure and pose-graph optimisation for long walks
 - Online estimation of the IMU-to-lidar time offset and extrinsic calibration
 - Voxel down‑sampling, outlier removal, ground‑plane fitting and measurements
-- Work‑mode configuration (wide 192° FOV, 2D mode, power‑on standby) and IP configuration from the app
+- 2D mode and IP configuration from the app
 - Exporting to LAS/LAZ and E57

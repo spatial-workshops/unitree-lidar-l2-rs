@@ -117,6 +117,59 @@ pub fn version_request_packet() -> Vec<u8> {
     user_command_packet(UserCommand::VersionGet, 0)
 }
 
+/// The lidar's work mode (packet type 107), a bit field stored on the lidar. The factory
+/// setting is 0: standard FOV, 3D, IMU on, Ethernet, spin up on power-on. A new mode takes
+/// effect after a reset ([`reset_packet`]), as in Unitree's examples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WorkMode(pub u32);
+
+impl WorkMode {
+    pub const WIDE_FOV: u32 = 1 << 0;
+    pub const MODE_2D: u32 = 1 << 1;
+    pub const IMU_OFF: u32 = 1 << 2;
+    /// Serial instead of Ethernet: never set from this app, or the lidar goes silent on UDP.
+    pub const SERIAL: u32 = 1 << 3;
+    pub const STANDBY_ON_POWER_UP: u32 = 1 << 4;
+
+    /// Ethernet, 3D, with the given options.
+    pub fn new(wide_fov: bool, imu: bool, spin_on_power_up: bool) -> Self {
+        let mut m = 0;
+        if wide_fov {
+            m |= Self::WIDE_FOV;
+        }
+        if !imu {
+            m |= Self::IMU_OFF;
+        }
+        if !spin_on_power_up {
+            m |= Self::STANDBY_ON_POWER_UP;
+        }
+        Self(m)
+    }
+    pub fn wide_fov(self) -> bool {
+        self.0 & Self::WIDE_FOV != 0
+    }
+    pub fn imu(self) -> bool {
+        self.0 & Self::IMU_OFF == 0
+    }
+    pub fn spin_on_power_up(self) -> bool {
+        self.0 & Self::STANDBY_ON_POWER_UP == 0
+    }
+    pub fn describe(self) -> String {
+        format!(
+            "{} FOV, {}, IMU {}, {}, {} on power-up",
+            if self.wide_fov() { "wide (192°)" } else { "standard (180°)" },
+            if self.0 & Self::MODE_2D != 0 { "2D" } else { "3D" },
+            if self.imu() { "on" } else { "off" },
+            if self.0 & Self::SERIAL != 0 { "serial" } else { "Ethernet" },
+            if self.spin_on_power_up() { "spin up" } else { "standby" },
+        )
+    }
+}
+
+pub fn work_mode_packet(mode: WorkMode) -> Vec<u8> {
+    make_packet(packet_type::WORK_MODE_CONFIG, &mode.0.to_le_bytes())
+}
+
 // ---------------------------------------------------------------------------
 // Decoded packets
 // ---------------------------------------------------------------------------

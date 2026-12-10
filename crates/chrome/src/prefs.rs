@@ -17,6 +17,10 @@ pub struct Prefs {
     pub static_duration: f64,
     pub handheld_duration: f64,
     pub handheld_uses_imu: bool,
+    /// Work-mode options for Device › Lidar settings.
+    pub lidar_wide_fov: bool,
+    pub lidar_imu: bool,
+    pub lidar_spin_on_power_up: bool,
     pub last_directory: Option<PathBuf>,
 }
 
@@ -33,6 +37,9 @@ impl Default for Prefs {
             static_duration: 10.0,
             handheld_duration: 60.0,
             handheld_uses_imu: true,
+            lidar_wide_fov: false,
+            lidar_imu: true,
+            lidar_spin_on_power_up: true,
             last_directory: None,
         }
     }

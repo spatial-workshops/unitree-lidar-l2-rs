@@ -56,6 +56,22 @@ fn start_rotation_packet_layout() {
 }
 
 #[test]
+fn work_mode_packet_layout() {
+    // 28 bytes as in Unitree's LidarWorkModeConfigPacket; 4 = IMU off.
+    let mode = protocol::WorkMode::new(false, false, true);
+    assert_eq!(mode.0, 4);
+    assert!(!mode.imu() && mode.spin_on_power_up() && !mode.wide_fov());
+    assert_eq!(protocol::WorkMode::default().0, 0);
+    assert_eq!(protocol::WorkMode::new(true, true, false).0, 1 | 16);
+    let bytes = protocol::work_mode_packet(mode);
+    assert_eq!(bytes.len(), 28);
+    assert_eq!(bytes[4..8], [107, 0, 0, 0]);
+    assert_eq!(bytes[8..12], [28, 0, 0, 0]);
+    assert_eq!(bytes[12..16], [4, 0, 0, 0]);
+    assert_eq!(bytes[16..20], protocol::crc32(&bytes[12..16]).to_le_bytes());
+}
+
+#[test]
 fn framer_decodes_command_packet_and_skips_garbage() {
     let mut framer = PacketFramer::new();
     let mut data = vec![1, 2, 3, 0x55, 0xAA];

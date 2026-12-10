@@ -88,6 +88,10 @@ pub enum Command {
     Disconnect,
     StartMotor,
     StopMotor,
+    /// Write the lidar's work mode (see `lidar_kit::WorkMode`) and reset it so it applies.
+    SetWorkMode {
+        mode: u32,
+    },
     /// `duration` in seconds (for handheld scans, the maximum duration).
     StartScan {
         mode: ScanMode,
@@ -165,6 +169,11 @@ pub struct DeviceInfo {
     pub dirty_index: Option<f32>,
     /// m/s²
     pub acceleration: Option<[f32; 3]>,
+    #[serde(default)]
+    pub imu_per_second: u32,
+    /// Points are streaming but no IMU data: the lidar's work mode has the IMU off.
+    #[serde(default)]
+    pub imu_missing: bool,
 }
 
 /// Live status of a handheld scan.

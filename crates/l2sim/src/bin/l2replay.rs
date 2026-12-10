@@ -111,12 +111,14 @@ struct Data {
     packets: Vec<Vec<TimedPoint>>,
     imu: Vec<(usize, ImuSample)>,
     seconds: f64,
+    /// Other packet types seen: (type, count).
+    other: std::collections::BTreeMap<u32, usize>,
 }
 
 fn load(o: &Opts) -> std::io::Result<Data> {
     let records = lidar_kit::recording::read_recording(&o.file)?;
     let mut framer = PacketFramer::new();
-    let mut data = Data { packets: Vec::new(), imu: Vec::new(), seconds: 0.0 };
+    let mut data = Data { packets: Vec::new(), imu: Vec::new(), seconds: 0.0, other: Default::default() };
     for (t, bytes) in &records {
         if *t < o.skip || *t > o.skip + o.duration {
             continue;
@@ -130,7 +132,9 @@ fn load(o: &Opts) -> std::io::Result<Data> {
                 data.packets.push(v);
             }
             LidarPacket::Imu(imu) => data.imu.push((data.packets.len(), ImuSample::from(&imu))),
-            _ => {}
+            LidarPacket::Other { packet_type, .. } => *data.other.entry(packet_type).or_default() += 1,
+            LidarPacket::Version(_) => *data.other.entry(lidar_kit::protocol::packet_type::VERSION).or_default() += 1,
+            LidarPacket::Ack(_) => *data.other.entry(lidar_kit::protocol::packet_type::ACK).or_default() += 1,
         });
     }
     Ok(data)
@@ -209,8 +213,15 @@ fn main() {
         n_points,
         data.imu.len()
     );
+    if !data.other.is_empty() {
+        let list: Vec<String> = data.other.iter().map(|(t, n)| format!("type {t} × {n}")).collect();
+        println!("  other packets: {}", list.join(", "));
+    }
     if data.imu.is_empty() {
-        println!("  (no IMU data: only lidar-only tracking is possible)");
+        println!(
+            "  (no IMU data: only lidar-only tracking is possible. The lidar's work mode has its IMU\n   \
+             switched off; turn it on with Device › Lidar settings in the app, or `l2probe --work-mode 0`.)"
+        );
     }
 
     if let Some((a, b, step)) = o.sweep {
