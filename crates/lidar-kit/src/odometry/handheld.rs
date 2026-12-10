@@ -96,6 +96,9 @@ pub struct HandheldStatus {
     pub started_moving: bool,
     /// The lidar was tilted more than 45° from upright (dome up) at the start.
     pub tilted: bool,
+    /// Tracking is lost right now (the last frames didn't register); points are held back
+    /// until it locks on again.
+    pub lost: bool,
     pub distance_travelled: f32,
     pub map_voxels: usize,
     pub output_points: usize,
@@ -113,6 +116,7 @@ impl Default for HandheldStatus {
             last_rmse: 0.0,
             started_moving: false,
             tilted: false,
+            lost: false,
             imu_samples: 0,
             imu_in_sync: true,
             gyro_bias: Vec3::ZERO,

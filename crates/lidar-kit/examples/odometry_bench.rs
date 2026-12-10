@@ -65,20 +65,45 @@ fn generate(seconds: f64, seed: u64, noise: SimNoise) -> Data {
     let rate = 216.0;
     let (mut t_pts, mut t_imu) = (0.0f64, 0.0f64);
     let mut data = Data { points: Vec::new(), imu: Vec::new(), packets: Vec::new() };
+    // Faults to test recovery: KNOCK=t0:dur:m/s² adds a jolt to the accelerometer;
+    // BLACKOUT=t0:dur drops all point packets for a while (lidar covered / pointed at the sky).
+    let window = |name: &str| -> Option<(f64, f64, f32)> {
+        let v = std::env::var(name).ok()?;
+        let f: Vec<f64> = v.split(':').map(|x| x.parse().expect("number")).collect();
+        Some((f[0], f[0] + f[1], f.get(2).copied().unwrap_or(0.0) as f32))
+    };
+    let knock = window("KNOCK");
+    let blackout = window("BLACKOUT");
+    // IMU_DROP=t0:dur drops the IMU stream for a while (points keep coming).
+    let imu_drop = window("IMU_DROP");
     while t_pts < seconds {
         while t_imu <= t_pts {
+            if imu_drop.is_some_and(|(a, b, _)| t_imu >= a && t_imu < b) {
+                t_imu += 1.0 / imu_rate;
+                continue;
+            }
             let bytes = lidar.imu_packet(t_imu, pose);
             if let Some(r) = recorder.as_mut() {
                 r.write_at(t_imu, &bytes).unwrap();
             }
             framer.feed_with(&bytes, |p| {
                 if let LidarPacket::Imu(imu) = p {
-                    data.imu.push(ImuSample::from(&imu));
+                    let mut s = ImuSample::from(&imu);
+                    if let Some((a, b, m)) = knock {
+                        if t_imu >= a && t_imu < b {
+                            s.accel.x += m;
+                        }
+                    }
+                    data.imu.push(s);
                 }
             });
             t_imu += 1.0 / imu_rate;
         }
         let bytes = lidar.point_packet(t_pts, 1.0 / rate, pose);
+        if blackout.is_some_and(|(a, b, _)| t_pts >= a && t_pts < b) {
+            t_pts += 1.0 / rate;
+            continue;
+        }
         if let Some(r) = recorder.as_mut() {
             r.write_at(t_pts, &bytes).unwrap();
         }

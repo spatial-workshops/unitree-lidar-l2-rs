@@ -16,7 +16,7 @@ pub use gyro::GyroIntegrator;
 pub use handheld::{HandheldConfig, HandheldOdometry, HandheldPhase, HandheldStatus, OdometryOutput};
 pub use icp::{register, solve6, IcpResult};
 pub use icp_odometry::IcpOdometry;
-pub use lio::{LioOdometry, LioTuning, START_MOTION_THRESHOLD};
+pub use lio::{LioOdometry, LioTuning, MAX_SPEED, START_MOTION_THRESHOLD};
 pub use mapper::{HandheldMapper, MapperResult, MapperSnapshot};
 pub use pose::{quat_angle, quat_exp, rotation_between, ImuSample, Pose, TimedPoint};
 pub use quality::{surface_thickness, SurfaceThickness};

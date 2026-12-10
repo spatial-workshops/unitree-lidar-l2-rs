@@ -303,6 +303,16 @@ it for your room.
 open fields), where the sidebar shows *frames not registered*. There is no loop closure, so
 expect slow drift on long walks.
 
+**Tracking lost.** A knock, a jolt or a glitch in the accelerometer can throw the speed estimate
+off; the filter then leaves the map and, left alone, coasts off in a straight line at that
+speed, smearing copies of the scan far outside the room. The filter now treats a speed above
+3 m/s, or a frame that cannot be matched, as *tracking lost*: it goes back to the last pose
+that matched, stops, and adds nothing to the scan until a frame matches the map again
+(with at least a quarter of its points). The sidebar shows **● Tracking lost**. Walk back to a
+spot that is already in the scan, within about 30 cm, and hold still for a moment to recover.
+IMU gaps longer than 50 ms are bridged as "no acceleration" rather than by stretching the last
+reading.
+
 ### Recording and reprocessing raw data
 
 **Files › Record Raw Data…** (while connected) saves every UDP datagram from the lidar to a
@@ -341,14 +351,16 @@ The tests check the pipeline end to end:
   with a biased gyro, and checks the recovered path and the map sharpness.
 - `crates/lidar-kit/tests/sim.rs` sends `l2sim`'s encoded packets through the framer, decoder
   and odometry: a noisy simulated walk must keep walls under 16 mm thick (90th percentile),
-  a stream without IMU data must fall back to lidar-only tracking, and a start on the move must
-  be detected.
+  a stream without IMU data must fall back to lidar-only tracking, a start on the move must
+  be detected, and a half-second accelerometer jolt must not make the scan run away.
 - `crates/lidar-kit/examples/odometry_bench.rs` is the benchmark used to tune the filter. It
   compares engines on the simulated walk (`ENGINES=icp,lio`), models a real unit's IMU
   (`IMU_HZ=1000 NOISE=l2real`) or a lidar held on its side (`SIDEWAYS=1`), can turn individual
   noise sources off (`NOISE=ideal`, …), overrides filter settings (`LIO=key=value,…`,
   `FRAME=seconds`), scores the clean-up filters against the true surfaces
-  (`FILTERS=all,voxel` or `FILTERS=strays,close,smooth=0.05,voxel=0.02`), and can dump the
+  (`FILTERS=all,voxel` or `FILTERS=strays,close,smooth=0.05,voxel=0.02`), injects faults
+  (`KNOCK=t0:seconds:m/s²` adds an accelerometer jolt, `BLACKOUT=t0:seconds` blinds the lidar,
+  `IMU_DROP=t0:seconds` cuts the IMU stream), and can dump the
   stream as a `.l2raw` file (`DUMP=walk.l2raw`).
 - `crates/lidar-kit/src/filters.rs` has unit tests for each clean-up filter (a noisy wall
   flattened to under 4 mm, corners kept square, strays removed, far views dropped).

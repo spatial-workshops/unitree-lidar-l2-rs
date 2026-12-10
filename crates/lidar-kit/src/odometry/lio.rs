@@ -38,9 +38,17 @@ const BA: usize = 12;
 /// Neighbours per plane fit.
 const K: usize = 5;
 
-/// Filter tuning. The defaults suit an L2 carried by hand.
 /// Gyro spread (rad/s) over 0.1 s averages above which the start counts as moving.
 pub const START_MOTION_THRESHOLD: f64 = 0.05;
+
+/// Faster than this (m/s) is not a handheld scan: the filter has gone wrong (a jolt, an IMU
+/// glitch, a bad match) and tracking is treated as lost.
+pub const MAX_SPEED: f64 = 3.0;
+/// IMU gaps longer than this (s) are bridged at constant velocity instead of integrating
+/// the last reading across them.
+const MAX_IMU_GAP: f64 = 0.05;
+
+/// Filter tuning. The defaults suit an L2 carried by hand.
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct LioTuning {
@@ -159,6 +167,11 @@ pub struct LioOdometry {
     no_imu: bool,
     /// Output is held back until this time after starting on the move.
     settle_until: f64,
+    /// State after the last frame that registered well, and its time.
+    last_good: State,
+    last_good_time: f64,
+    /// Consecutive frames that failed to register (tracking lost while > 0).
+    lost_frames: usize,
 }
 
 #[inline]
@@ -212,6 +225,15 @@ impl LioOdometry {
             last_position: Vec3::ZERO,
             no_imu: false,
             settle_until: f64::NEG_INFINITY,
+            last_good: State {
+                rot: DQuat::IDENTITY,
+                pos: DVec3::ZERO,
+                vel: DVec3::ZERO,
+                bg: DVec3::ZERO,
+                ba: DVec3::ZERO,
+            },
+            last_good_time: f64::NEG_INFINITY,
+            lost_frames: 0,
         }
     }
 
@@ -359,6 +381,8 @@ impl LioOdometry {
         let rot = rotation_between(accel.as_vec3().normalize(), Vec3::Z).as_dquat();
         let bg = if moving { DVec3::ZERO } else { gyro };
         self.x = State { rot, pos: -(rot * self.lidar_in_imu), vel: DVec3::ZERO, bg, ba: DVec3::ZERO };
+        self.last_good = self.x;
+        self.last_good_time = last.time;
         self.status.gyro_bias = bg.as_vec3();
 
         // Initial uncertainty: attitude from gravity is good to ~0.5°, biases less certain.
@@ -396,7 +420,7 @@ impl LioOdometry {
         let r = DMat3::from_quat(self.x.rot);
         let body: Vec<Vec3> =
             frame.iter().map(|tp| (tp.point.position().as_dvec3() + self.lidar_in_imu).as_vec3()).collect();
-        self.integrate(&frame, &body, r, self.x.pos, true);
+        self.integrate(&frame, &body, r, self.x.pos, true, true);
         self.status.phase = HandheldPhase::Tracking;
         self.status.imu_in_sync = true;
         true
@@ -477,17 +501,47 @@ impl LioOdometry {
             }
             // Mid-point of the two samples bounding the interval.
             let gyro = 0.5 * (prev.gyro + s.gyro).as_dvec3();
-            let accel = 0.5 * (prev.accel + s.accel).as_dvec3();
             let dt = s.time - self.time;
+            let accel = if dt > MAX_IMU_GAP { self.accel_at_rest() } else { 0.5 * (prev.accel + s.accel).as_dvec3() };
             steps.push(self.propagate(gyro, accel, dt));
             prev = s;
         }
         if t_end > self.time {
+            // Past the last IMU sample: hold its reading briefly, but don't extrapolate one
+            // (vibration-noisy) sample across a long gap.
             let dt = t_end - self.time;
-            steps.push(self.propagate(prev.gyro.as_dvec3(), prev.accel.as_dvec3(), dt));
+            let accel = if dt > MAX_IMU_GAP { self.accel_at_rest() } else { prev.accel.as_dvec3() };
+            steps.push(self.propagate(prev.gyro.as_dvec3(), accel, dt));
         }
         self.last_imu = Some(prev);
         steps
+    }
+
+    /// The accelerometer reading that means "no acceleration" in the current attitude.
+    fn accel_at_rest(&self) -> DVec3 {
+        (-(self.x.rot.inverse() * self.gravity) + self.x.ba) / self.accel_scale
+    }
+
+    /// Tracking failed for this frame: go back to the last good position, at rest, with the
+    /// position uncertain enough for the next frames to lock on again (keeping the
+    /// gyro-propagated attitude, which doesn't depend on the failed match).
+    fn lose_track(&mut self, predicted: State) {
+        self.lost_frames += 1;
+        self.status.frames_degraded += 1;
+        let good = self.last_good;
+        self.x = State { rot: predicted.rot, pos: good.pos, vel: DVec3::ZERO, bg: good.bg, ba: good.ba };
+        for i in 0..N {
+            for j in 0..N {
+                let pos_or_vel = |k: usize| (POS..VEL + 3).contains(&k);
+                if (pos_or_vel(i) || pos_or_vel(j)) && i != j {
+                    self.p[i][j] = 0.0;
+                }
+            }
+        }
+        for i in 0..3 {
+            self.p[POS + i][POS + i] = 0.05;
+            self.p[VEL + i][VEL + i] = 0.25;
+        }
     }
 
     fn process_frame(&mut self, frame_end: f64) {
@@ -519,17 +573,29 @@ impl LioOdometry {
             })
             .collect();
 
-        // 3. Iterated update.
+        // 3. Iterated update, then a sanity check: enough matches (more while re-acquiring
+        // after losing track) and a speed a person could carry the lidar at.
+        let predicted = self.x;
         let source = voxel_centroids(&body, self.tuning.scan_voxel);
-        let ok = self.update(&source);
-        if !ok {
-            self.status.frames_degraded += 1;
+        let matched = self.update(&source);
+        // Lost, or no lidar for a while (IMU-only drift): demand a clearly good match.
+        let reacquiring = self.lost_frames > 0 || frame_end - self.last_good_time > 1.0;
+        let needed = if reacquiring { (source.len() / 4).max(30) } else { 0 };
+        let ok = matched && self.status.last_correspondences >= needed && self.x.vel.length() < MAX_SPEED;
+        if ok {
+            self.lost_frames = 0;
+            self.last_good = self.x;
+            self.last_good_time = frame_end;
+        } else {
+            self.lose_track(predicted);
         }
+        self.status.lost = self.lost_frames > 0;
 
-        // 4. Output and map.
+        // 4. Output and map: only frames that registered (a lost frame's points would be
+        // in the wrong place).
         let r = DMat3::from_quat(self.x.rot);
         let pos = self.x.pos;
-        self.integrate(&frame, &body, r, pos, ok);
+        self.integrate(&frame, &body, r, pos, ok, ok);
         self.status.frames_processed += 1;
         self.status.gyro_bias = self.x.bg.as_vec3();
         if self.map.voxel_count() > 3_000_000 {
@@ -650,12 +716,20 @@ impl LioOdometry {
         self.x.ba += v(BA);
     }
 
-    fn integrate(&mut self, frame: &[TimedPoint], body: &[Vec3], r: DMat3, pos: DVec3, add_to_map: bool) {
+    fn integrate(
+        &mut self,
+        frame: &[TimedPoint],
+        body: &[Vec3],
+        r: DMat3,
+        pos: DVec3,
+        add_to_map: bool,
+        add_to_output: bool,
+    ) {
         let rf = r.as_mat3();
         let tf = pos.as_vec3();
         // While the filter settles after starting on the move, its early frames are
         // smeared; keep them out of the output.
-        let room = if self.time < self.settle_until {
+        let room = if !add_to_output || self.time < self.settle_until {
             0
         } else {
             self.config.max_output_points.saturating_sub(self.output.len())

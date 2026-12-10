@@ -778,6 +778,7 @@ impl Session {
             imu_in_sync: s.imu_in_sync,
             started_moving: s.started_moving,
             tilted: s.tilted,
+            lost: s.lost,
         });
         let scan = self.scan.as_ref().map(|scan| {
             let has_trajectory = !self.scan_trajectory.is_empty();

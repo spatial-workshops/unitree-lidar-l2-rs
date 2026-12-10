@@ -110,6 +110,18 @@ fn run_stream_at(
     end: f64,
     imu_rate: f64,
 ) -> HandheldOdometry {
+    run_stream_with(lidar, pose, start, end, imu_rate, |_| {})
+}
+
+/// Like `run_stream_at`, passing every IMU sample through `tweak` first (to inject faults).
+fn run_stream_with(
+    lidar: &mut FakeLidar,
+    pose: impl Fn(f64) -> Pose + Copy,
+    start: f64,
+    end: f64,
+    imu_rate: f64,
+    tweak: impl Fn(&mut ImuSample),
+) -> HandheldOdometry {
     let with_imu = imu_rate > 0.0;
     let mut odometry = HandheldOdometry::new(HandheldConfig::default());
     let mut framer = PacketFramer::new();
@@ -120,7 +132,9 @@ fn run_stream_at(
         while with_imu && t_imu <= t_pts {
             framer.feed_with(&lidar.imu_packet(t_imu, pose), |p| {
                 if let LidarPacket::Imu(imu) = p {
-                    odometry.add_imu(&ImuSample::from(&imu));
+                    let mut sample = ImuSample::from(&imu);
+                    tweak(&mut sample);
+                    odometry.add_imu(&sample);
                 }
             });
             t_imu += 1.0 / imu_rate;
@@ -167,6 +181,39 @@ fn lidar_inertial_odometry_keeps_walls_sharp_on_a_noisy_walk() {
     // The simulated range noise alone gives ~11 mm.
     assert!(th.patches > 100);
     assert!(th.p90 < 0.016, "wall thickness p90 {} m", th.p90);
+}
+
+#[test]
+fn recovers_from_a_jolt_instead_of_running_away() {
+    // Half a second of 40 m/s² on one accelerometer axis (a knock, or a glitch in the IMU
+    // stream). Unchecked, the velocity it adds carries the filter off the map, every later
+    // frame fails to register, and the scan streaks away for hundreds of metres.
+    let mut lidar = FakeLidar::new(11);
+    lidar.clock_offset = 700.0;
+    lidar.noise = SimNoise::default();
+    let pose = |t: f64| walking_pose(t, 2.0);
+    let seconds = 15.0;
+    let knock = (700.0 + 8.0, 700.0 + 8.5);
+    let odometry = run_stream_with(&mut lidar, pose, 0.0, seconds, 250.0, |s| {
+        if s.time >= knock.0 && s.time < knock.1 {
+            s.accel.x += 40.0;
+        }
+    });
+    let status = odometry.status().clone();
+    let err = (status.pose.translation - pose(seconds).translation).length();
+    let th = surface_thickness(odometry.output(), 0.4);
+    println!(
+        "jolt: {} frames ({} not registered), {:.2} m, final error {:.1} mm, thickness p90 {:.1} mm",
+        status.frames_processed,
+        status.frames_degraded,
+        status.distance_travelled,
+        err * 1000.0,
+        th.p90 * 1000.0
+    );
+    assert!(status.distance_travelled < 15.0, "travelled {} m", status.distance_travelled);
+    assert!(!status.lost);
+    assert!(err < 0.1, "final position error {err} m");
+    assert!(th.p90 < 0.02, "wall thickness p90 {} m", th.p90);
 }
 
 #[test]

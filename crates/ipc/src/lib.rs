@@ -226,6 +226,9 @@ pub struct HandheldInfo {
     /// The lidar was held more than 45° from upright at the start.
     #[serde(default)]
     pub tilted: bool,
+    /// Tracking is lost right now; no points are added until it locks on again.
+    #[serde(default)]
+    pub lost: bool,
 }
 
 /// The last finished scan (or loaded file).

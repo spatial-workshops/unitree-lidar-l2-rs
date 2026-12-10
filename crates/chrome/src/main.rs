@@ -1220,6 +1220,11 @@ fn handheld_status(h: &HandheldInfo, no_imu: bool) -> impl IntoElement {
     let mut col = div().flex().flex_col().gap_0p5();
     if h.initializing {
         col = col.child(status_line(ORANGE, "✋ Hold still — calibrating…"));
+    } else if h.lost {
+        col = col.child(status_line(ORANGE, "● Tracking lost — no points are being added")).child(caption(
+            "Walk back to a spot that's already in the scan and hold the lidar steady for a moment; \
+                 tracking resumes when it recognises the surroundings. Avoid knocks and sudden jerks.",
+        ));
     } else {
         col = col
             .child(status_line(GREEN, "● Tracking"))
