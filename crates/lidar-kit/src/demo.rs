@@ -1,7 +1,7 @@
 //! A synthetic "room" point cloud roughly like what an L2 sitting on a desk would see, so the
 //! viewer can be tried without hardware.
 
-use crate::cloud::{LidarPoint, PointCloud};
+use crate::cloud::{LidarPoint, PointCloud, Viewpoints};
 use glam::Vec3;
 use std::f32::consts::PI;
 
@@ -50,7 +50,7 @@ pub fn make_room(point_count: usize, seed: u64) -> PointCloud {
         }
         pts.push(LidarPoint::new(p.x, p.y, p.z, reflect));
     }
-    PointCloud::new(pts)
+    PointCloud { viewpoints: Viewpoints::Fixed(Vec3::ZERO), ..PointCloud::new(pts) }
 }
 
 /// Small, fast, deterministic PRNG.

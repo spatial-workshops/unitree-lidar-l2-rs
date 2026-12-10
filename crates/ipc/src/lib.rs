@@ -12,7 +12,7 @@
 //! For hand testing, the renderer also accepts a bare command name for commands without
 //! fields (`load_demo`, `reset_view`, `disconnect`, …).
 
-use lidar_kit::ColorField;
+use lidar_kit::{ColorField, FilterReport, FilterSettings};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -119,6 +119,14 @@ pub enum Command {
         min: f32,
         max: f32,
     },
+    /// Clean-up filters for scans (they never change the scan; see `show_filtered`).
+    SetFilters {
+        settings: FilterSettings,
+    },
+    /// Show the filtered version of the scan (true) or the original.
+    ShowFiltered {
+        on: bool,
+    },
     ResetView,
     LoadDemo,
     OpenPly {
@@ -215,6 +223,19 @@ pub struct ScanInfo {
     pub frames_degraded: usize,
     /// Suggested file name stem, e.g. `L2-20250101-120000`.
     pub file_stem: String,
+    /// The clean-up filters are running.
+    #[serde(default)]
+    pub filtering: bool,
+    /// The view (and Export) shows the filtered version.
+    #[serde(default)]
+    pub showing_filtered: bool,
+    #[serde(default)]
+    pub filtered_point_count: Option<usize>,
+    #[serde(default)]
+    pub filter_report: Option<FilterReport>,
+    /// The scan records where the lidar was (needed by "prefer close measurements").
+    #[serde(default)]
+    pub has_viewpoints: bool,
 }
 
 /// An `.l2raw` recording in progress.
@@ -295,6 +316,8 @@ mod tests {
             Command::Display { settings: DisplaySettings::default() },
             Command::OpenPly { path: "/tmp/a b.ply".into() },
             Command::LoadDemo,
+            Command::SetFilters { settings: FilterSettings::default() },
+            Command::ShowFiltered { on: true },
         ];
         for c in cmds {
             assert_eq!(Command::parse(&c.to_line()).unwrap(), c);

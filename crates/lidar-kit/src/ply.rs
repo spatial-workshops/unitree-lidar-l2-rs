@@ -201,7 +201,7 @@ pub fn read_bytes(data: &[u8]) -> Result<PointCloud, PlyError> {
             }
         }
     }
-    Ok(PointCloud { points, captured_at: SystemTime::now(), duration: 0.0 })
+    Ok(PointCloud::new(points))
 }
 
 fn type_size(t: &str) -> Option<usize> {

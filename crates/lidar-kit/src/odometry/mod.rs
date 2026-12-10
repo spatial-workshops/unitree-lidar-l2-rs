@@ -5,7 +5,7 @@ mod gyro;
 mod handheld;
 mod icp;
 mod icp_odometry;
-mod linalg;
+pub(crate) mod linalg;
 mod lio;
 mod mapper;
 mod pose;
@@ -13,7 +13,7 @@ mod quality;
 mod voxel_map;
 
 pub use gyro::GyroIntegrator;
-pub use handheld::{HandheldConfig, HandheldOdometry, HandheldPhase, HandheldStatus};
+pub use handheld::{HandheldConfig, HandheldOdometry, HandheldPhase, HandheldStatus, OdometryOutput};
 pub use icp::{register, solve6, IcpResult};
 pub use icp_odometry::IcpOdometry;
 pub use lio::{LioOdometry, LioTuning, START_MOTION_THRESHOLD};

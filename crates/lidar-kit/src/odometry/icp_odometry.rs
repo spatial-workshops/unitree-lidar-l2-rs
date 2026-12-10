@@ -4,7 +4,7 @@
 //! deskew, register against a local voxel map with robust point-to-point ICP, integrate.
 
 use super::gyro::GyroIntegrator;
-use super::handheld::{HandheldConfig, HandheldPhase, HandheldStatus};
+use super::handheld::{HandheldConfig, HandheldPhase, HandheldStatus, OdometryOutput};
 use super::icp;
 use super::pose::{quat_angle, rotation_between, ImuSample, Pose, TimedPoint};
 use super::voxel_map::{voxel_downsample, VoxelMap};
@@ -16,6 +16,8 @@ pub struct IcpOdometry {
     status: HandheldStatus,
     /// Registered, deskewed points in the world frame (gravity aligned, origin = start pose).
     output: Vec<LidarPoint>,
+    /// Index into `trajectory` of the frame each output point came from.
+    output_frames: Vec<u32>,
     /// Sensor positions, one per frame.
     trajectory: Vec<Vec3>,
     poses: Vec<(f64, Pose)>,
@@ -38,6 +40,7 @@ impl IcpOdometry {
             config,
             status: HandheldStatus::default(),
             output: Vec::new(),
+            output_frames: Vec::new(),
             trajectory: Vec::new(),
             poses: Vec::new(),
             pending: Vec::new(),
@@ -68,8 +71,13 @@ impl IcpOdometry {
     }
 
     /// Hands over the output cloud and trajectory.
-    pub fn into_parts(self) -> (Vec<LidarPoint>, Vec<Vec3>, HandheldStatus) {
-        (self.output, self.trajectory, self.status)
+    pub fn into_parts(self) -> OdometryOutput {
+        OdometryOutput {
+            points: self.output,
+            point_frames: self.output_frames,
+            trajectory: self.trajectory,
+            status: self.status,
+        }
     }
 
     // --- Input ---
@@ -307,12 +315,14 @@ impl IcpOdometry {
         let t = pose.translation;
         let room = self.config.max_output_points.saturating_sub(self.output.len());
         self.output.reserve(room.min(points.len()));
+        let frame_index = self.trajectory.len() as u32;
         let mut world = Vec::with_capacity(points.len());
         for (i, (src, body)) in points.iter().enumerate() {
             let w = r * *body + t;
             world.push(w);
             if i < room {
                 self.output.push(LidarPoint::new(w.x, w.y, w.z, src.intensity));
+                self.output_frames.push(frame_index);
             }
         }
         if add_to_map {

@@ -17,7 +17,8 @@ use lidar_kit::odometry::{
 };
 use lidar_kit::sim::{walking_pose, FakeLidar, Scene, SimNoise};
 
-use lidar_kit::{LidarPacket, LidarPoint, PacketFramer};
+use lidar_kit::filters::{self, FilterSettings};
+use lidar_kit::{LidarPacket, LidarPoint, PacketFramer, Viewpoints};
 use std::time::Instant;
 
 const CLOCK: f64 = 1_000.0;
@@ -219,6 +220,65 @@ fn run(name: &str, data: &Data, scene: &Scene, make: &dyn Fn() -> HandheldOdomet
         th.p90 * 1e3,
         th.patches
     );
+    // FILTERS=all (or e.g. strays,close,smooth=0.1,voxel=0.02): score each clean-up filter.
+    if let Ok(spec) = std::env::var("FILTERS") {
+        let out = odometry.into_parts();
+        let viewpoints = Viewpoints::PerFrame { positions: out.trajectory, frame_of_point: out.point_frames };
+        let mut settings = FilterSettings {
+            drop_strays: false,
+            prefer_close: false,
+            smooth: false,
+            voxel: false,
+            ..Default::default()
+        };
+        let mut stages = Vec::new();
+        let items: Vec<&str> = spec.split(',').collect();
+        let items = if items.first() == Some(&"all") {
+            [&["strays", "close", "smooth"][..], &items[1..]].concat()
+        } else {
+            items
+        };
+        for item in items {
+            let (key, value) = item.split_once('=').map_or((item, None), |(k, v)| (k, v.parse::<f32>().ok()));
+            let label = match key {
+                "strays" => {
+                    settings.drop_strays = true;
+                    "+ drop strays".to_string()
+                }
+                "close" => {
+                    settings.prefer_close = true;
+                    "+ prefer close".to_string()
+                }
+                "smooth" => {
+                    settings.smooth = true;
+                    settings.smooth_radius = value.unwrap_or(0.1);
+                    format!("+ smooth {:.0} cm", settings.smooth_radius * 100.0)
+                }
+                "voxel" => {
+                    settings.voxel = true;
+                    settings.voxel_size = value.unwrap_or(0.02);
+                    format!("+ voxel {:.0} cm", settings.voxel_size * 100.0)
+                }
+                other => panic!("unknown filter {other}"),
+            };
+            stages.push((label, settings));
+        }
+        let never = std::sync::atomic::AtomicBool::new(false);
+        for (label, settings) in stages {
+            let (pts, report) = filters::apply(&out.points, &viewpoints, &settings, &never).unwrap();
+            let step = (pts.len() / 400_000).max(1);
+            print_stats(&label, &stats(scene, pts.iter().step_by(step).map(|p| a.apply(p.position()))));
+            let th = surface_thickness(&pts, 0.4);
+            println!(
+                "  {:<22} {} points, thickness median {:.1} mm p90 {:.1} mm, {:.2} s",
+                "",
+                pts.len(),
+                th.median * 1e3,
+                th.p90 * 1e3,
+                report.seconds
+            );
+        }
+    }
 }
 
 fn main() {

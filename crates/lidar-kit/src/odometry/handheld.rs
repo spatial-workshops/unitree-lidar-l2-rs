@@ -68,6 +68,18 @@ pub enum HandheldPhase {
     Tracking,
 }
 
+/// Everything a finished handheld scan produced.
+#[derive(Debug, Clone, Default)]
+pub struct OdometryOutput {
+    /// Registered points in the world frame.
+    pub points: Vec<LidarPoint>,
+    /// For each point, the index into `trajectory` of the frame it was measured in.
+    pub point_frames: Vec<u32>,
+    /// Lidar positions, one per frame.
+    pub trajectory: Vec<Vec3>,
+    pub status: HandheldStatus,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct HandheldStatus {
     pub phase: HandheldPhase,
@@ -154,7 +166,7 @@ impl HandheldOdometry {
     pub fn poses(&self) -> &[(f64, Pose)] {
         delegate!(self, o => o.poses())
     }
-    pub fn into_parts(self) -> (Vec<LidarPoint>, Vec<Vec3>, HandheldStatus) {
+    pub fn into_parts(self) -> OdometryOutput {
         delegate!(self, o => o.into_parts())
     }
     pub fn map_points(&self) -> Vec<Vec3> {

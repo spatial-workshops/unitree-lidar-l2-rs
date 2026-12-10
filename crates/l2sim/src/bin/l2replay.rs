@@ -7,14 +7,17 @@
 //!     l2replay scan.l2raw --sweep-imu-offset -10:10:2.5
 //!     l2replay scan.l2raw --inspect      # IMU diagnostics: rate, clock, units, axes
 //!     l2replay still.l2raw --static      # the sensor's own noise floor (lidar not moved)
+//!     l2replay scan.l2raw --filters all  # what each clean-up filter does to sharpness
 //!
 //! The recording should start with the lidar held still for a second, like a handheld scan.
 
+use lidar_kit::filters::{self, FilterSettings};
 use lidar_kit::odometry::{
     surface_thickness, HandheldConfig, HandheldOdometry, IcpOdometry, ImuSample, LioOdometry, LioTuning, TimedPoint,
 };
-use lidar_kit::{ply, LidarPacket, PacketFramer};
+use lidar_kit::{ply, LidarPacket, LidarPoint, PacketFramer, Viewpoints};
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, SystemTime};
 
 const USAGE: &str = "usage: l2replay FILE.l2raw [options]
@@ -33,7 +36,12 @@ const USAGE: &str = "usage: l2replay FILE.l2raw [options]
   --skip S                   ignore the first S seconds of the recording
   --duration S               process at most S seconds
   --max-range M              ignore returns beyond M metres (default 40)
-  --tune key=value           filter tuning, e.g. --tune scan_voxel=0.15 (repeatable)";
+  --tune key=value           filter tuning, e.g. --tune scan_voxel=0.15 (repeatable)
+  --filters LIST             run the app's clean-up filters on the result and report the
+                             sharpness after each one. LIST is `all` (the app's defaults) or
+                             comma-separated: strays, intensity=N, close, smooth=RADIUS_M,
+                             voxel=SIZE_M, e.g. --filters strays,close,smooth=0.1
+                             With --ply, the filtered cloud is written.";
 
 struct Opts {
     file: PathBuf,
@@ -48,6 +56,7 @@ struct Opts {
     duration: f64,
     max_range: f32,
     tuning: LioTuning,
+    filters: Option<FilterSettings>,
 }
 
 fn usage() -> ! {
@@ -70,6 +79,7 @@ fn parse() -> Opts {
         duration: f64::INFINITY,
         max_range: 40.0,
         tuning: LioTuning::default(),
+        filters: None,
     };
     let mut file = None;
     while let Some(a) = args.next() {
@@ -96,6 +106,12 @@ fn parse() -> Opts {
             "--skip" => o.skip = num(val()),
             "--duration" => o.duration = num(val()),
             "--max-range" => o.max_range = num(val()) as f32,
+            "--filters" => {
+                o.filters = Some(parse_filters(&val()).unwrap_or_else(|e| {
+                    eprintln!("l2replay: --filters: {e}");
+                    usage()
+                }))
+            }
             "--tune" => {
                 let kv = val();
                 let (k, v) = kv.split_once('=').unwrap_or_else(|| usage());
@@ -289,6 +305,10 @@ fn main() {
             "  This is the sensor's own noise in this room. A handheld scan of the same room can't be \
              sharper than this; if it's close, the remaining fuzz is range noise, not motion."
         );
+        if let Some(f) = &o.filters {
+            let filtered = run_filters(&points, &Viewpoints::Fixed(glam::Vec3::ZERO), f);
+            write_ply(&o, &filtered, data.seconds);
+        }
         return;
     }
     if let Some((a, b, step)) = o.sweep {
@@ -314,17 +334,109 @@ fn main() {
         report(name, &out);
         last = Some(out);
     }
-    if let (Some(path), Some(out)) = (&o.ply, last) {
-        let points = out.odometry.output();
-        let duration = Duration::from_secs_f64(data.seconds).as_secs_f64();
-        match ply::write_points(points, SystemTime::now(), duration, path) {
-            Ok(()) => println!("Wrote {} points to {}", points.len(), path.display()),
-            Err(e) => {
-                eprintln!("l2replay: cannot write {}: {e}", path.display());
-                std::process::exit(1)
-            }
+    let Some(out) = last else { return };
+    let out = out.odometry.into_parts();
+    let points = match &o.filters {
+        Some(f) => {
+            let viewpoints = Viewpoints::PerFrame { positions: out.trajectory, frame_of_point: out.point_frames };
+            run_filters(&out.points, &viewpoints, f)
+        }
+        None => out.points,
+    };
+    write_ply(&o, &points, data.seconds);
+}
+
+fn write_ply(o: &Opts, points: &[LidarPoint], seconds: f64) {
+    let Some(path) = &o.ply else { return };
+    let duration = Duration::from_secs_f64(seconds).as_secs_f64();
+    match ply::write_points(points, SystemTime::now(), duration, path) {
+        Ok(()) => println!("Wrote {} points to {}", points.len(), path.display()),
+        Err(e) => {
+            eprintln!("l2replay: cannot write {}: {e}", path.display());
+            std::process::exit(1)
         }
     }
+}
+
+fn parse_filters(spec: &str) -> Result<FilterSettings, String> {
+    if spec == "all" || spec == "default" {
+        return Ok(FilterSettings::default());
+    }
+    let mut f =
+        FilterSettings { drop_strays: false, prefer_close: false, smooth: false, voxel: false, ..Default::default() };
+    for item in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let (key, value) = item.split_once('=').map_or((item, None), |(k, v)| (k, Some(v)));
+        let num = |v: Option<&str>, default: f32| -> Result<f32, String> {
+            v.map_or(Ok(default), |v| v.parse().map_err(|_| format!("bad number in `{item}`")))
+        };
+        match key {
+            "strays" => f.drop_strays = true,
+            "intensity" => {
+                f.drop_strays = true;
+                f.min_intensity = num(value, 5.0)?;
+            }
+            "close" => f.prefer_close = true,
+            "smooth" => {
+                f.smooth = true;
+                f.smooth_radius = num(value, f.smooth_radius)?;
+            }
+            "voxel" => {
+                f.voxel = true;
+                f.voxel_size = num(value, f.voxel_size)?;
+            }
+            _ => return Err(format!("unknown filter `{key}`")),
+        }
+    }
+    Ok(f)
+}
+
+/// Runs the filters one stage at a time, reporting sharpness after each; returns the result.
+fn run_filters(points: &[LidarPoint], viewpoints: &Viewpoints, f: &FilterSettings) -> Vec<LidarPoint> {
+    let thickness = |pts: &[LidarPoint]| {
+        let th = surface_thickness(pts, 0.4);
+        format!("median {:.1} mm, p90 {:.1} mm", th.median * 1e3, th.p90 * 1e3)
+    };
+    println!("clean-up filters:");
+    println!("  {:<34} {:>10} points   {}", "original", points.len(), thickness(points));
+    let off = FilterSettings { drop_strays: false, prefer_close: false, smooth: false, voxel: false, ..*f };
+    let mut stages: Vec<(String, FilterSettings)> = Vec::new();
+    let mut cumulative = off;
+    if f.drop_strays {
+        cumulative.drop_strays = true;
+        let label = if f.min_intensity > 0.0 {
+            format!("+ drop strays (intensity < {})", f.min_intensity)
+        } else {
+            "+ drop strays".into()
+        };
+        stages.push((label, cumulative));
+    }
+    if f.prefer_close {
+        cumulative.prefer_close = true;
+        stages.push(("+ prefer close measurements".into(), cumulative));
+    }
+    if f.smooth {
+        cumulative.smooth = true;
+        stages.push((format!("+ surface smoothing ({:.0} cm)", f.smooth_radius * 100.0), cumulative));
+    }
+    if f.voxel {
+        cumulative.voxel = true;
+        stages.push((format!("+ voxel averaging ({:.0} cm)", f.voxel_size * 100.0), cumulative));
+    }
+    let never = AtomicBool::new(false);
+    let mut result = points.to_vec();
+    for (label, settings) in stages {
+        let (out, report) = filters::apply(points, viewpoints, &settings, &never).expect("not cancelled");
+        let mut note = format!("{:.2} s", report.seconds);
+        if report.intensity_skipped {
+            note += ", intensity cutoff skipped (most points are weaker)";
+        }
+        if report.prefer_close_skipped {
+            note += ", prefer-close skipped (no sensor positions)";
+        }
+        println!("  {label:<34} {:>10} points   {}   ({note})", out.len(), thickness(&out));
+        result = out;
+    }
+    result
 }
 
 // ---------------------------------------------------------------------------

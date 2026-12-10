@@ -1,6 +1,7 @@
 //! Settings remembered between launches (connection, display and scan preferences).
 
 use l2_ipc::{DisplaySettings, ScanMode, DEFAULT_HOST_PORT, DEFAULT_LIDAR_IP, DEFAULT_LIDAR_PORT};
+use lidar_kit::FilterSettings;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -21,6 +22,8 @@ pub struct Prefs {
     pub lidar_wide_fov: bool,
     pub lidar_imu: bool,
     pub lidar_spin_on_power_up: bool,
+    /// Clean-up filters for scans.
+    pub filters: FilterSettings,
     pub last_directory: Option<PathBuf>,
 }
 
@@ -40,6 +43,7 @@ impl Default for Prefs {
             lidar_wide_fov: false,
             lidar_imu: true,
             lidar_spin_on_power_up: true,
+            filters: FilterSettings::default(),
             last_directory: None,
         }
     }

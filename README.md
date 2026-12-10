@@ -210,12 +210,39 @@ on the right. Closing the controls window quits the app. If you close the 3D win
      own frame.
    - the *Range filter* discards returns closer or farther than the limits you set. Use it to
      remove hits on the mount or far‑away clutter
-6. **Files:**
+6. **Clean-up filters** sharpen a finished scan without touching it: see below.
+7. **Files:**
    - **Export PLY…** (⌘E / Ctrl+E) saves the scan as a binary PLY with float `x y z intensity`,
-     in metres, in the lidar frame
+     in metres, in the lidar frame. When the filtered version is on screen, it saves that
+     instead (*Export Filtered PLY…*)
    - **Open PLY…** (⌘O / Ctrl+O)
    - **Export Trajectory CSV…** writes the handheld sensor path
    - **Load Demo Cloud** shows a synthetic room
+
+### Clean-up filters
+
+A finished scan (or an opened file) is always shown **as captured** first. The filters run in
+the background on a copy, and the *Show: Original / Filtered* switch in the *Clean-up filters*
+section, or **C** in the 3D window, flips between the two with the camera and colours
+unchanged, so you can compare. Changing a setting reruns the filters (a few seconds for a
+2-minute handheld scan). Settings are remembered.
+
+| Filter | What it does | Cost |
+|---|---|---|
+| **Drop stray points** (on) | Removes points with fewer than 3 others within 5 cm (widening to 15 cm at long range): edge "ghosts" where the beam half-hit an edge, dust, reflections. Optionally also returns weaker than an intensity cutoff (0 keeps all; skipped if it would remove most of the cloud, e.g. with the lidar's grayscale output off). | Isolated real detail (a thin cable seen once) |
+| **Prefer close measurements** (off) | Where a spot was measured more than once (handheld scans), keeps only the views from closest and most head-on (cost = range ÷ cos incidence, within 1.5× or 30 cm of the best, at least 8 points per 10 cm cell). Needs to know where the lidar was, which scans made in the app record and files don't. | Thins the cloud |
+| **Surface smoothing** (on, 5 cm) | Moves each point onto the plane fitted to its neighbourhood (3, 5 or 10 cm), blended between neighbouring patches so there are no seams. Near edges and corners each point snaps to the surface it lies on, so corners stay square. Small or rounded objects with no flat fit stay as captured. | Thin parts (a table top's two faces) can merge; fine detail under the radius is flattened |
+| **Voxel averaging** (off, 2 cm) | Replaces the points in each 1, 2 or 5 cm cube with their average: an even density and a much smaller file. | Resolution; on its own it removes little noise (cells are as thin as the noise) |
+
+**What to expect.** On the simulated handheld walk (40 s, L2-like noise, error measured
+against the true surfaces), surface smoothing at 5 cm brings the error from 12 mm RMS (7.4 mm
+median) to 3.5 mm RMS (1.3 mm median, 7 mm at the 99th percentile); at 10 cm the median is
+similar but the tail is longer. 3 cm is too small for that density. Within a couple of
+centimetres of a corner, it can't tell which wall a point belongs to, so those points stay
+about as noisy as captured. The simulator's noise barely depends on range or angle, so there
+*prefer close* only thins the cloud. Real sensors are noisier far away and at glancing
+angles, so try it on your own scans. `l2replay --filters` (below) measures each filter on a
+recording.
 
 **Coordinate frame** (from Unitree's SDK): the origin is the centre of the lidar's bottom
 mounting face, **+X points away from the cable outlet**, +Y is 90° counter‑clockwise from X, and
@@ -290,13 +317,16 @@ Then:
 ./target/release/l2replay scan.l2raw --inspect
 # find the IMU-to-point time offset that gives the sharpest walls
 ./target/release/l2replay scan.l2raw --sweep-imu-offset -10:10:2
+# what each clean-up filter does to the sharpness (and --ply writes the filtered cloud)
+./target/release/l2replay scan.l2raw --filters strays,close,smooth=0.05,voxel=0.02
 # replay it into the app, as if the lidar were connected (lidar IP 127.0.0.1)
 scripts/sim.sh --replay scan.l2raw
 ```
 
 To see how much of the fuzz is the sensor itself, record a few seconds with the lidar
 **standing still** and run `l2replay still.l2raw --static`: it measures wall thickness of the
-raw points with no tracking at all. A handheld scan of the same room can't be sharper.
+raw points with no tracking at all. A handheld scan of the same room can't be sharper, before
+clean-up filters (add `--filters all` to see what they make of it).
 
 `l2replay --help` lists further options (`--tune key=value` for filter parameters, `--skip`,
 `--duration`, `--max-range`). The *surface thickness* it prints is the median and 90th
@@ -314,7 +344,11 @@ The tests check the pipeline end to end:
   compares engines on the simulated walk (`ENGINES=icp,lio`), models a real unit's IMU
   (`IMU_HZ=1000 NOISE=l2real`) or a lidar held on its side (`SIDEWAYS=1`), can turn individual
   noise sources off (`NOISE=ideal`, …), overrides filter settings (`LIO=key=value,…`,
-  `FRAME=seconds`), and can dump the stream as a `.l2raw` file (`DUMP=walk.l2raw`).
+  `FRAME=seconds`), scores the clean-up filters against the true surfaces
+  (`FILTERS=all,voxel` or `FILTERS=strays,close,smooth=0.05,voxel=0.02`), and can dump the
+  stream as a `.l2raw` file (`DUMP=walk.l2raw`).
+- `crates/lidar-kit/src/filters.rs` has unit tests for each clean-up filter (a noisy wall
+  flattened to under 4 mm, corners kept square, strays removed, far views dropped).
 
 ---
 
@@ -359,6 +393,8 @@ One JSON object per line. Commands are tagged by `cmd`:
 | `set_source` | `source` (`live`\|`scan`) |
 | `display` | `settings`: `color_field`, `point_size`, `show_grid`, `show_axes`, `show_trajectory`, `level_with_gravity` |
 | `range_filter` | `min`, `max` (m) |
+| `set_filters` | `settings`: `drop_strays`, `min_intensity`, `prefer_close`, `smooth`, `smooth_radius` (m), `voxel`, `voxel_size` (m) |
+| `show_filtered` | `on` (show the filtered scan, and export it) |
 | `reset_view`, `load_demo`, `raise`, `quit` | — |
 | `open_ply`, `export_ply`, `export_trajectory` | `path` |
 
@@ -381,7 +417,8 @@ crates/lidar-kit/             Device + data layer, no GUI dependencies (reusable
   src/framer.rs               Splits a byte stream into validated packets
   src/connection.rs           UDP socket, receive thread, commands (start/stop motor…)
   src/capture.rs              Thread-safe live ring buffer + scan accumulation + stats
-  src/cloud.rs                Point / cloud types, bounds, colour-range statistics
+  src/cloud.rs                Point / cloud types, viewpoints, bounds, colour-range statistics
+  src/filters.rs              Clean-up filters: strays, prefer close, smoothing, voxel average
   src/ply.rs                  PLY export / import
   src/demo.rs                 Synthetic demo cloud
   src/sim.rs                  Simulated L2: ray-cast scene → real point/IMU/version/ACK packets
@@ -471,6 +508,7 @@ Beyond replacing the demo UI with the L2 app, these template issues were fixed:
 
 - Loop closure and pose-graph optimisation for long walks
 - Online estimation of the IMU-to-lidar time offset and extrinsic calibration
-- Voxel down‑sampling, outlier removal, ground‑plane fitting and measurements
+- Ground‑plane fitting and measurements
+- Saving per-point viewpoints in PLY files, so *prefer close* works on reopened scans
 - 2D mode and IP configuration from the app
 - Exporting to LAS/LAZ and E57

@@ -7,6 +7,7 @@
 //! - [`cloud`]: point / cloud types, bounds and colour-range statistics
 //! - [`ply`]: PLY export / import
 //! - [`demo`]: a synthetic test cloud
+//! - [`filters`]: clean-up filters for finished scans (stray points, smoothing, …)
 //! - [`odometry`]: handheld motion correction (gyro integration, voxel map, ICP)
 //!
 //! Nothing here depends on a GUI, so the crate can be reused by other tools.
@@ -15,6 +16,7 @@ pub mod capture;
 pub mod cloud;
 pub mod connection;
 pub mod demo;
+pub mod filters;
 pub mod framer;
 pub mod odometry;
 pub mod ply;
@@ -23,8 +25,9 @@ pub mod recording;
 pub mod sim;
 
 pub use capture::{CaptureBuffer, CaptureStats};
-pub use cloud::{BoundingBox, ColorField, LidarPoint, PointCloud};
+pub use cloud::{BoundingBox, ColorField, LidarPoint, PointCloud, Viewpoints};
 pub use connection::{ConnectionConfig, ConnectionError, LidarUdpConnection};
+pub use filters::{FilterReport, FilterSettings};
 pub use framer::PacketFramer;
 pub use protocol::{
     LidarAckPacket, LidarCalibration, LidarDataInfo, LidarImuPacket, LidarInsideState, LidarPacket, LidarPointPacket,

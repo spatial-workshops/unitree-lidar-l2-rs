@@ -8,12 +8,15 @@ use glam::Vec3;
 use l2_ipc::{
     ConnectionState, DeviceInfo, DisplaySource, EngineState, Event, HandheldInfo, RecordingInfo, ScanInfo, ScanMode,
 };
+use lidar_kit::filters::{self, FilterReport, FilterSettings};
 use lidar_kit::odometry::{HandheldConfig, HandheldMapper, HandheldPhase, HandheldStatus, MapperResult};
 use lidar_kit::recording::RawRecorder;
 use lidar_kit::{
-    demo, ply, CaptureBuffer, ConnectionConfig, LidarPacket, LidarPoint, LidarUdpConnection, PointCloud, WorkMode,
+    demo, ply, CaptureBuffer, ConnectionConfig, LidarPacket, LidarPoint, LidarUdpConnection, PointCloud, Viewpoints,
+    WorkMode,
 };
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -29,6 +32,12 @@ pub enum DisplayUpdate {
 enum JobResult {
     Opened { path: PathBuf, result: Result<PointCloud, String> },
     Saved { what: &'static str, path: PathBuf, result: Result<(), String> },
+}
+
+/// Clean-up filters running on their own thread.
+struct FilterJob {
+    result: Receiver<Option<(Vec<LidarPoint>, FilterReport)>>,
+    cancel: Arc<AtomicBool>,
 }
 
 struct Finishing {
@@ -66,6 +75,13 @@ pub struct Session {
     scan_points: Arc<Vec<LidarPoint>>,
     scan_name: String,
     scan_trajectory: Vec<Vec3>,
+
+    // Clean-up filters (never change `scan_points`; the result is kept alongside).
+    filter_settings: FilterSettings,
+    filtered_points: Option<Arc<Vec<LidarPoint>>>,
+    filter_report: Option<FilterReport>,
+    filter_job: Option<FilterJob>,
+    show_filtered: bool,
 
     // Display.
     source: DisplaySource,
@@ -119,6 +135,11 @@ impl Session {
             scan_points: Arc::new(Vec::new()),
             scan_name: "Scan".into(),
             scan_trajectory: Vec::new(),
+            filter_settings: FilterSettings::default(),
+            filtered_points: None,
+            filter_report: None,
+            filter_job: None,
+            show_filtered: false,
             source: DisplaySource::Live,
             min_range: 0.05,
             max_range: MAX_RANGE_DEFAULT,
@@ -141,7 +162,7 @@ impl Session {
 
     /// Whether `tick` needs to run (otherwise the event loop can sleep).
     pub fn is_active(&self) -> bool {
-        self.connection.is_some() || self.finishing.is_some() || !self.jobs.is_empty()
+        self.connection.is_some() || self.finishing.is_some() || !self.jobs.is_empty() || self.filter_job.is_some()
     }
 
     pub fn take_display_update(&mut self) -> Option<DisplayUpdate> {
@@ -163,6 +184,7 @@ impl Session {
     pub fn title(&self) -> String {
         match self.source {
             DisplaySource::Live => "Live".into(),
+            DisplaySource::Scan if self.showing_filtered() => format!("{} (filtered)", self.scan_name),
             DisplaySource::Scan => self.scan_name.clone(),
         }
     }
@@ -293,6 +315,7 @@ impl Session {
                 self.last_color_range_at = None;
                 self.scan = None;
                 self.scan_points = Arc::new(Vec::new());
+                self.clear_filtered();
                 self.scan_trajectory.clear();
                 self.scan_name = "Handheld (recording)".into();
                 self.set_source(DisplaySource::Scan);
@@ -317,6 +340,8 @@ impl Session {
             points,
             captured_at: self.scan_started_wall,
             duration: self.scan_started.elapsed().as_secs_f64(),
+            // The lidar sat at the origin (levelling rotates about it).
+            viewpoints: Viewpoints::Fixed(Vec3::ZERO),
         };
         self.scan_trajectory.clear();
         self.scan_name = format!("Scan {}", time_of_day(self.scan_started_wall));
@@ -329,6 +354,96 @@ impl Session {
         let points = Arc::new(cloud.points);
         self.scan_points = points.clone();
         self.scan = Some(Arc::new(PointCloud { points: Vec::new(), ..cloud }));
+        // A new scan is shown as captured first; its filtered version is prepared meanwhile.
+        self.show_filtered = false;
+        self.clear_filtered();
+        self.run_filters();
+    }
+
+    fn clear_filtered(&mut self) {
+        if let Some(job) = self.filter_job.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+        self.filtered_points = None;
+        self.filter_report = None;
+    }
+
+    // --- Clean-up filters ---
+
+    pub fn set_filters(&mut self, settings: FilterSettings) {
+        if settings == self.filter_settings {
+            return;
+        }
+        self.filter_settings = settings;
+        self.run_filters();
+    }
+
+    /// Shows the filtered (true) or the original scan. Shown as soon as it's ready.
+    pub fn show_filtered(&mut self, on: bool) {
+        let was = self.showing_filtered();
+        self.show_filtered = on;
+        if self.showing_filtered() != was {
+            self.refresh_display(false);
+        }
+    }
+
+    pub fn toggle_filtered(&mut self) {
+        if self.source == DisplaySource::Scan && self.filter_settings.any() && self.scan.is_some() {
+            self.show_filtered(!self.show_filtered);
+        }
+    }
+
+    fn showing_filtered(&self) -> bool {
+        self.show_filtered && self.filtered_points.is_some() && self.mapper.is_none()
+    }
+
+    /// (Re)starts the filters on the current scan, cancelling a run in progress. A filtered
+    /// version already on screen stays there until the new one is ready.
+    fn run_filters(&mut self) {
+        if let Some(job) = self.filter_job.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+        let Some(scan) = self.scan.clone().filter(|_| self.filter_settings.any() && !self.scan_points.is_empty())
+        else {
+            let was_showing = self.showing_filtered();
+            self.clear_filtered();
+            self.show_filtered = false;
+            if was_showing {
+                self.refresh_display(false);
+            }
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (points, settings, flag) = (self.scan_points.clone(), self.filter_settings, cancel.clone());
+        std::thread::Builder::new()
+            .name("L2 filters".into())
+            .spawn(move || {
+                let _ = tx.send(filters::apply(&points, &scan.viewpoints, &settings, &flag));
+            })
+            .expect("spawn filter thread");
+        self.filter_job = Some(FilterJob { result: rx, cancel });
+    }
+
+    fn poll_filters(&mut self) {
+        let Some(job) = &self.filter_job else { return };
+        match job.result.try_recv() {
+            Ok(Some((points, report))) => {
+                self.filter_job = None;
+                log::info!("filters: {report:?}");
+                self.filtered_points = Some(Arc::new(points));
+                self.filter_report = Some(report);
+                if self.showing_filtered() {
+                    self.refresh_display(false);
+                }
+            }
+            Ok(None) => self.filter_job = None,
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.filter_job = None;
+                self.error("Filtering failed", "The filter thread stopped unexpectedly.");
+            }
+        }
     }
 
     /// Handheld: show the mapper's latest preview (built on its own thread; never blocks).
@@ -407,7 +522,8 @@ impl Session {
             return;
         };
         let (captured_at, duration) = (scan.captured_at, scan.duration);
-        let points = self.scan_points.clone();
+        // Saves what is shown: the filtered version when it's on screen.
+        let points = self.displayed_scan_points();
         let (tx, rx) = mpsc::channel();
         let p = path.clone();
         std::thread::spawn(move || {
@@ -521,9 +637,10 @@ impl Session {
                         Some(DisplayUpdate::Static { points: Arc::new(Vec::new()), fit: false, recolor: false });
                     return;
                 }
-                self.displayed_points = self.scan_points.len();
-                self.display_update =
-                    Some(DisplayUpdate::Static { points: self.scan_points.clone(), fit, recolor: true });
+                let points = self.displayed_scan_points();
+                self.displayed_points = points.len();
+                // Switching between original and filtered keeps the colours, for comparison.
+                self.display_update = Some(DisplayUpdate::Static { points, fit, recolor: fit });
                 self.path_update = Some(self.scan_trajectory.clone());
             }
             DisplaySource::Live => {
@@ -534,12 +651,20 @@ impl Session {
         }
     }
 
+    fn displayed_scan_points(&self) -> Arc<Vec<LidarPoint>> {
+        match &self.filtered_points {
+            Some(f) if self.showing_filtered() => f.clone(),
+            _ => self.scan_points.clone(),
+        }
+    }
+
     // --- Timer ---
 
     /// Runs at ~10 Hz while active. Point data never passes through here in live mode.
     pub fn tick(&mut self) {
         self.poll_jobs();
         self.poll_finishing();
+        self.poll_filters();
         if self.connection.is_none() {
             return;
         }
@@ -665,6 +790,12 @@ impl Session {
                 frames_processed: self.handheld_status.as_ref().map_or(0, |s| s.frames_processed),
                 frames_degraded: self.handheld_status.as_ref().map_or(0, |s| s.frames_degraded),
                 file_stem: format!("L2-{}", captured.format("%Y%m%d-%H%M%S")),
+                filtering: self.filter_job.is_some(),
+                // What was asked for: while the filters run, the original stays on screen.
+                showing_filtered: self.show_filtered && self.filter_settings.any(),
+                filtered_point_count: self.filtered_points.as_ref().map(|f| f.len()),
+                filter_report: self.filter_report.clone(),
+                has_viewpoints: scan.viewpoints.is_known(),
             }
         });
         EngineState {

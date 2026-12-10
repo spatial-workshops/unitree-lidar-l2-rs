@@ -135,6 +135,8 @@ impl App {
                 self.settings = settings;
             }
             Command::RangeFilter { min, max } => self.session.set_range_filter(min, max),
+            Command::SetFilters { settings } => self.session.set_filters(settings),
+            Command::ShowFiltered { on } => self.session.show_filtered(on),
             Command::ResetView => self.reset_view(),
             Command::LoadDemo => self.session.load_demo(),
             Command::OpenPly { path } => self.session.open_ply(path),
@@ -416,6 +418,15 @@ impl ApplicationHandler<UserEvent> for App {
                 event: KeyEvent { logical_key: Key::Character(c), state: ElementState::Pressed, .. },
                 ..
             } if matches!(c.as_str(), "f" | "F" | "r" | "R") => self.reset_view(),
+            WindowEvent::KeyboardInput {
+                event: KeyEvent { logical_key: Key::Character(c), state: ElementState::Pressed, repeat: false, .. },
+                ..
+            } if matches!(c.as_str(), "c" | "C") => {
+                // Flip between the original scan and its filtered version.
+                self.session.toggle_filtered();
+                self.next_tick = Instant::now();
+                self.needs_redraw = true;
+            }
             _ => {}
         }
     }

@@ -61,6 +61,37 @@ impl BoundingBox {
     }
 }
 
+/// Where the lidar was when each point of a cloud was measured. Clean-up filters use it to
+/// judge how far away, and at what angle, a point was seen.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum Viewpoints {
+    /// E.g. a cloud read from a file.
+    #[default]
+    Unknown,
+    /// Every point was measured from here (a static scan: the lidar's origin).
+    Fixed(Vec3),
+    /// Handheld scan: the lidar's position per frame, and each point's frame.
+    PerFrame { positions: Vec<Vec3>, frame_of_point: Vec<u32> },
+}
+
+impl Viewpoints {
+    pub fn is_known(&self) -> bool {
+        !matches!(self, Viewpoints::Unknown)
+    }
+
+    /// Where point `i` was measured from.
+    #[inline]
+    pub fn of(&self, i: usize) -> Option<Vec3> {
+        match self {
+            Viewpoints::Unknown => None,
+            Viewpoints::Fixed(p) => Some(*p),
+            Viewpoints::PerFrame { positions, frame_of_point } => {
+                frame_of_point.get(i).and_then(|&f| positions.get(f as usize)).copied()
+            }
+        }
+    }
+}
+
 /// A captured point cloud plus some metadata.
 #[derive(Debug, Clone)]
 pub struct PointCloud {
@@ -68,11 +99,12 @@ pub struct PointCloud {
     pub captured_at: SystemTime,
     /// Seconds.
     pub duration: f64,
+    pub viewpoints: Viewpoints,
 }
 
 impl PointCloud {
     pub fn new(points: Vec<LidarPoint>) -> Self {
-        Self { points, captured_at: SystemTime::now(), duration: 0.0 }
+        Self { points, captured_at: SystemTime::now(), duration: 0.0, viewpoints: Viewpoints::Unknown }
     }
 
     pub fn len(&self) -> usize {

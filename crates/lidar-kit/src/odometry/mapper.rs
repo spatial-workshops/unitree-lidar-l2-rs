@@ -3,7 +3,7 @@
 
 use super::handheld::{HandheldConfig, HandheldOdometry, HandheldStatus};
 use super::pose::{ImuSample, TimedPoint};
-use crate::cloud::{LidarPoint, PointCloud};
+use crate::cloud::{LidarPoint, PointCloud, Viewpoints};
 use crate::protocol::LidarPacket;
 use glam::Vec3;
 use std::sync::mpsc;
@@ -142,11 +142,13 @@ fn worker(inner: Arc<Inner>, mut odometry: HandheldOdometry, tx: mpsc::Sender<Ma
         if finished {
             odometry.flush();
             let duration = started.elapsed().as_secs_f64();
-            let (output, trajectory, status) = odometry.into_parts();
+            let out = odometry.into_parts();
+            let viewpoints =
+                Viewpoints::PerFrame { positions: out.trajectory.clone(), frame_of_point: out.point_frames };
             let _ = tx.send(MapperResult {
-                cloud: PointCloud { points: output, captured_at: started_at, duration },
-                trajectory,
-                status,
+                cloud: PointCloud { points: out.points, captured_at: started_at, duration, viewpoints },
+                trajectory: out.trajectory,
+                status: out.status,
             });
             return;
         }

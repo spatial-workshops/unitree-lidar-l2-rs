@@ -20,7 +20,7 @@
 // Index loops read most clearly in matrix code.
 #![allow(clippy::needless_range_loop)]
 
-use super::handheld::{HandheldConfig, HandheldPhase, HandheldStatus};
+use super::handheld::{HandheldConfig, HandheldPhase, HandheldStatus, OdometryOutput};
 use super::linalg::{identity, mat_vec, mul, mul_t, spd_inverse, sym_eigen3, symmetrize, zeros, Mat};
 use super::pose::{rotation_between, ImuSample, Pose, TimedPoint};
 use super::voxel_map::{voxel_centroids, VoxelMap};
@@ -135,6 +135,8 @@ pub struct LioOdometry {
     tuning: LioTuning,
     status: HandheldStatus,
     output: Vec<LidarPoint>,
+    /// Index into `trajectory` of the frame each output point came from.
+    output_frames: Vec<u32>,
     trajectory: Vec<Vec3>,
     poses: Vec<(f64, Pose)>,
 
@@ -193,6 +195,7 @@ impl LioOdometry {
             tuning,
             status: HandheldStatus::default(),
             output: Vec::new(),
+            output_frames: Vec::new(),
             trajectory: Vec::new(),
             poses: Vec::new(),
             pending: Vec::new(),
@@ -227,8 +230,13 @@ impl LioOdometry {
     pub fn poses(&self) -> &[(f64, Pose)] {
         &self.poses
     }
-    pub fn into_parts(self) -> (Vec<LidarPoint>, Vec<Vec3>, HandheldStatus) {
-        (self.output, self.trajectory, self.status)
+    pub fn into_parts(self) -> OdometryOutput {
+        OdometryOutput {
+            points: self.output,
+            point_frames: self.output_frames,
+            trajectory: self.trajectory,
+            status: self.status,
+        }
     }
     pub fn map_points(&self) -> Vec<Vec3> {
         self.map.all_points()
@@ -653,12 +661,14 @@ impl LioOdometry {
             self.config.max_output_points.saturating_sub(self.output.len())
         };
         self.output.reserve(room.min(body.len()));
+        let frame_index = self.trajectory.len() as u32;
         let mut world = Vec::with_capacity(body.len());
         for (i, (src, &b)) in frame.iter().zip(body).enumerate() {
             let w = rf * b + tf;
             world.push(w);
             if i < room {
                 self.output.push(LidarPoint::new(w.x, w.y, w.z, src.point.intensity));
+                self.output_frames.push(frame_index);
             }
         }
         if add_to_map {

@@ -18,7 +18,7 @@ use gpui::{
     SharedString, Window, WindowBounds, WindowOptions,
 };
 use l2_ipc::{Command, ConnectionState, DisplaySettings, DisplaySource, EngineState, Event, HandheldInfo, ScanMode};
-use lidar_kit::{ColorField, WorkMode};
+use lidar_kit::{ColorField, FilterReport, FilterSettings, WorkMode};
 use prefs::Prefs;
 use renderer_process::{Incoming, RendererProcess};
 use std::cell::Cell;
@@ -41,12 +41,13 @@ enum Field {
     LocalPort = 2,
     RangeMin = 3,
     RangeMax = 4,
+    MinIntensity = 5,
 }
 
 impl Field {
     fn accepts(self, c: char) -> bool {
         match self {
-            Field::LidarIp | Field::RangeMin | Field::RangeMax => c.is_ascii_digit() || c == '.',
+            Field::LidarIp | Field::RangeMin | Field::RangeMax | Field::MinIntensity => c.is_ascii_digit() || c == '.',
             Field::LidarPort | Field::LocalPort => c.is_ascii_digit(),
         }
     }
@@ -55,6 +56,7 @@ impl Field {
             Field::LidarIp => 15,
             Field::LidarPort | Field::LocalPort => 5,
             Field::RangeMin | Field::RangeMax => 6,
+            Field::MinIntensity => 5,
         }
     }
 }
@@ -97,6 +99,7 @@ impl Controls {
             prefs.local_port.to_string(),
             format_range(prefs.range_min),
             format_range(prefs.range_max),
+            format_range(prefs.filters.min_intensity),
         ];
         let fields = texts
             .into_iter()
@@ -137,6 +140,7 @@ impl Controls {
                 // Push the current settings so the renderer matches the UI from the start.
                 self.send(Command::Display { settings: self.prefs.display });
                 self.send(Command::RangeFilter { min: self.prefs.range_min, max: self.prefs.range_max });
+                self.send(Command::SetFilters { settings: self.prefs.filters });
                 cx.spawn(async move |this, cx| {
                     while let Some(incoming) = events.next().await {
                         let done = incoming.is_none();
@@ -244,6 +248,12 @@ impl Controls {
         self.send(Command::Display { settings: self.prefs.display });
     }
 
+    fn set_filters(&mut self, f: impl FnOnce(&mut FilterSettings)) {
+        f(&mut self.prefs.filters);
+        self.prefs.save();
+        self.send(Command::SetFilters { settings: self.prefs.filters });
+    }
+
     fn open_ply(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -278,6 +288,8 @@ impl Controls {
         }
         let (name, ext) = if trajectory {
             (format!("{}-trajectory.csv", scan.file_stem), "csv")
+        } else if scan.showing_filtered {
+            (format!("{}-filtered.ply", scan.file_stem), "ply")
         } else {
             (format!("{}.ply", scan.file_stem), "ply")
         };
@@ -432,6 +444,15 @@ impl Controls {
                     self.prefs.range_max = max;
                     self.prefs.save();
                     self.send(Command::RangeFilter { min, max });
+                }
+            }
+            Field::MinIntensity => {
+                let text = self.field(Field::MinIntensity);
+                let value = if text.is_empty() { Ok(0.0) } else { text.parse::<f32>() };
+                if let Ok(v) = value.map(|v| v.clamp(0.0, 255.0)) {
+                    if v != self.prefs.filters.min_intensity {
+                        self.set_filters(|f| f.min_intensity = v);
+                    }
                 }
             }
         }
@@ -813,9 +834,14 @@ impl Controls {
                         .flex()
                         .flex_wrap()
                         .gap_2()
-                        .child(button("export-ply", "Export PLY…", ButtonStyle::Normal, false, cx, |this, _, cx| {
-                            this.export(false, cx)
-                        }))
+                        .child(button(
+                            "export-ply",
+                            if scan.showing_filtered { "Export Filtered PLY…" } else { "Export PLY…" },
+                            ButtonStyle::Normal,
+                            scan.showing_filtered && scan.filtering,
+                            cx,
+                            |this, _, cx| this.export(false, cx),
+                        ))
                         .when(scan.has_trajectory, |d| {
                             d.child(button(
                                 "export-csv",
@@ -829,6 +855,136 @@ impl Controls {
                 );
         }
         section("Scan").child(body)
+    }
+
+    fn filters_section(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
+        let f = self.prefs.filters;
+        let scan = self.engine.scan.as_ref().filter(|_| !self.engine.scanning && !self.engine.finishing);
+        let can_compare = scan.is_some() && f.any();
+        let showing_filtered = scan.is_some_and(|s| s.showing_filtered);
+
+        let mut body =
+            card().child(div().flex().flex_col().gap_1().child(caption("Show")).child(div().flex().child(segmented(
+                "compare",
+                &[(false, "Original"), (true, "Filtered")],
+                showing_filtered,
+                !can_compare || !self.renderer_running(),
+                cx,
+                |this: &mut Self, on, cx| {
+                    if on && this.engine.source != DisplaySource::Scan {
+                        this.send(Command::SetSource { source: DisplaySource::Scan });
+                    }
+                    this.send(Command::ShowFiltered { on });
+                    cx.notify();
+                },
+            ))));
+        if let Some(scan) = scan {
+            if scan.filtering {
+                body = body.child(div().flex().flex_col().gap_1().child(caption("Filtering…")).child(busy_bar()));
+            } else if let (Some(n), Some(r)) = (scan.filtered_point_count, &scan.filter_report) {
+                body = body.child(caption(filter_summary(scan.point_count, n, r)));
+            }
+        }
+
+        body = body
+            .child(divider())
+            .child(checkbox("f-strays", "Drop stray points", f.drop_strays, false, cx, |this: &mut Self, cx| {
+                this.set_filters(|f| f.drop_strays = !f.drop_strays);
+                cx.notify();
+            }))
+            .when(f.drop_strays, |b| {
+                b.child(labeled(
+                    "Weaker than intensity",
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(self.text_field(Field::MinIntensity, px(52.), window, cx))
+                        .child(div().text_xs().text_color(color(SECONDARY)).child("0 = keep")),
+                ))
+                .child(caption(
+                    "Removes points with fewer than 3 others within 5 cm (more at long range): edge \
+                     ghosts, dust, reflections.",
+                ))
+            })
+            .child(checkbox(
+                "f-close",
+                "Prefer close measurements",
+                f.prefer_close,
+                false,
+                cx,
+                |this: &mut Self, cx| {
+                    this.set_filters(|f| f.prefer_close = !f.prefer_close);
+                    cx.notify();
+                },
+            ))
+            .when(f.prefer_close, |b| {
+                b.child(caption(
+                    "Where a spot was measured more than once, keeps only the views from closest and most \
+                     head-on. Most useful for handheld scans.",
+                ))
+                .when(scan.is_some_and(|s| !s.has_viewpoints), |b| {
+                    b.child(status_line(
+                        ORANGE,
+                        "This cloud doesn't record where the lidar was (files don't), so this filter is skipped.",
+                    ))
+                })
+            })
+            .child(checkbox("f-smooth", "Surface smoothing", f.smooth, false, cx, |this: &mut Self, cx| {
+                this.set_filters(|f| f.smooth = !f.smooth);
+                cx.notify();
+            }))
+            .when(f.smooth, |b| {
+                b.child(labeled(
+                    "Neighbourhood",
+                    div().w(px(170.)).flex().child(segmented(
+                        "smooth-radius",
+                        &[(0.03f32, "3 cm"), (0.05, "5 cm"), (0.1, "10 cm")],
+                        f.smooth_radius,
+                        false,
+                        cx,
+                        |this: &mut Self, r, cx| {
+                            this.set_filters(|f| f.smooth_radius = r);
+                            cx.notify();
+                        },
+                    )),
+                ))
+                .child(caption(
+                    "Moves points onto the surface fitted to their neighbours: walls, floors and edges get \
+                     much sharper; small or rounded objects are left as captured. Thin parts (a table top's \
+                     two faces) can merge. Use a bigger neighbourhood for sparse scans.",
+                ))
+            })
+            .child(checkbox("f-voxel", "Voxel averaging", f.voxel, false, cx, |this: &mut Self, cx| {
+                this.set_filters(|f| f.voxel = !f.voxel);
+                cx.notify();
+            }))
+            .when(f.voxel, |b| {
+                b.child(labeled(
+                    "Cell size",
+                    div().w(px(170.)).flex().child(segmented(
+                        "voxel-size",
+                        &[(0.01f32, "1 cm"), (0.02, "2 cm"), (0.05, "5 cm")],
+                        f.voxel_size,
+                        false,
+                        cx,
+                        |this: &mut Self, v, cx| {
+                            this.set_filters(|f| f.voxel_size = v);
+                            cx.notify();
+                        },
+                    )),
+                ))
+                .child(caption(
+                    "One averaged point per cell: an even density and a much smaller file. Run it after \
+                     smoothing; on its own it removes little noise.",
+                ))
+            })
+            .child(divider())
+            .child(caption(
+                "Filters never change the scan. Press C in the 3D window to flip between original and \
+                 filtered; Export saves the one shown.",
+            ));
+        section("Clean-up filters").child(body)
     }
 
     fn display_section(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
@@ -1119,12 +1275,37 @@ impl Render for Controls {
                     .child(self.connection_section(window, cx))
                     .child(self.device_section(cx))
                     .child(self.scan_section(cx))
+                    .child(self.filters_section(window, cx))
                     .child(self.display_section(window, cx))
                     .child(self.files_section(cx))
                     .when_some(notice, |d, n| d.child(status_line(YELLOW, n)))
                     .child(self.renderer_footer(cx)),
             )
     }
+}
+
+/// "1,234,567 points (−42%) · 627 strays · 995,223 seen better up close · 1.3 s"
+fn filter_summary(original: usize, filtered: usize, r: &FilterReport) -> String {
+    let change = if original > 0 { (filtered as f64 / original as f64 - 1.0) * 100.0 } else { 0.0 };
+    let mut parts = vec![format!("{} points ({change:+.0}%)", thousands(filtered))];
+    if r.weak_removed > 0 {
+        parts.push(format!("{} weak", thousands(r.weak_removed)));
+    }
+    if r.strays_removed > 0 {
+        parts.push(format!("{} strays", thousands(r.strays_removed)));
+    }
+    if r.far_removed > 0 {
+        parts.push(format!("{} seen better up close", thousands(r.far_removed)));
+    }
+    if r.smoothed > 0 {
+        parts.push(format!("{} smoothed", thousands(r.smoothed)));
+    }
+    parts.push(format!("{:.1} s", r.seconds));
+    let mut s = parts.join(" · ");
+    if r.intensity_skipped {
+        s += ". Intensity cutoff not applied: it would remove most points (is the lidar's grayscale output off?)";
+    }
+    s
 }
 
 fn format_range(v: f32) -> String {
