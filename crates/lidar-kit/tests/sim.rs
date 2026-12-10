@@ -99,9 +99,21 @@ fn run_stream(
     end: f64,
     with_imu: bool,
 ) -> HandheldOdometry {
+    run_stream_at(lidar, pose, start, end, if with_imu { 250.0 } else { 0.0 })
+}
+
+/// Like `run_stream`, with the IMU at `imu_rate` Hz (0 = no IMU).
+fn run_stream_at(
+    lidar: &mut FakeLidar,
+    pose: impl Fn(f64) -> Pose + Copy,
+    start: f64,
+    end: f64,
+    imu_rate: f64,
+) -> HandheldOdometry {
+    let with_imu = imu_rate > 0.0;
     let mut odometry = HandheldOdometry::new(HandheldConfig::default());
     let mut framer = PacketFramer::new();
-    let (rate, imu_rate) = (216.0, 250.0);
+    let rate = 216.0;
     let (mut t_pts, mut t_imu) = (start, start);
     let mut timed: Vec<TimedPoint> = Vec::new();
     while t_pts < end {
@@ -186,4 +198,23 @@ fn notices_a_start_on_the_move() {
     let truth_moved = (pose(10.0).translation - pose(4.0).translation).length();
     println!("moving start: moved {moved:.3} m, truth {truth_moved:.3} m");
     assert!((moved - truth_moved).abs() < 0.1, "moved {moved} m, truth {truth_moved} m");
+}
+
+#[test]
+fn a_still_start_with_real_l2_imu_noise_is_not_taken_for_motion() {
+    // A real L2's IMU reads ≈0.06 rad/s and ≈0.6 m/s² of motor vibration per sample at rest,
+    // at about 1 kHz. That must not trip the start-motion check or upset tracking.
+    let mut lidar = FakeLidar::new(11);
+    lidar.clock_offset = 700.0;
+    lidar.noise = SimNoise { gyro_sigma: 0.063, accel_sigma: 0.56, ..SimNoise::default() };
+    let pose = |t: f64| walking_pose(t, 2.0);
+    let odometry = run_stream_at(&mut lidar, pose, 0.0, 10.0, 1000.0);
+    let status = odometry.status();
+    assert!(matches!(odometry, HandheldOdometry::Lio(_)));
+    assert!(!status.started_moving);
+    let err = (status.pose.translation - pose(10.0).translation).length();
+    let th = surface_thickness(odometry.output(), 0.4);
+    println!("real-noise walk: final error {:.1} mm, thickness p90 {:.1} mm", err * 1e3, th.p90 * 1e3);
+    assert!(err < 0.03, "final position error {err} m");
+    assert!(th.p90 < 0.016, "wall thickness p90 {} m", th.p90);
 }

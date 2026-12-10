@@ -311,7 +311,7 @@ impl FakeLidar {
 
         let mut payload = Vec::with_capacity(56);
         self.info(&mut payload, 56, t);
-        for v in [q.x, q.y, q.z, q.w, gyro.x, gyro.y, gyro.z, accel.x, accel.y, accel.z] {
+        for v in [q.w, q.x, q.y, q.z, gyro.x, gyro.y, gyro.z, accel.x, accel.y, accel.z] {
             payload.extend_from_slice(&v.to_le_bytes());
         }
         make_packet(packet_type::IMU_DATA, &payload)

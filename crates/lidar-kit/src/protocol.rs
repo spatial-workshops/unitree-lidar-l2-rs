@@ -252,7 +252,7 @@ impl LidarPointPacket {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LidarImuPacket {
     pub info: LidarDataInfo,
-    /// (x, y, z, w)
+    /// Orientation as sent, w first: (w, x, y, z) (verified on a real L2 against gravity).
     pub quaternion: [f32; 4],
     /// rad/s
     pub angular_velocity: [f32; 3],

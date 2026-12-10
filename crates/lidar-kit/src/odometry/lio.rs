@@ -39,6 +39,9 @@ const BA: usize = 12;
 const K: usize = 5;
 
 /// Filter tuning. The defaults suit an L2 carried by hand.
+/// Gyro spread (rad/s) over 0.1 s averages above which the start counts as moving.
+pub const START_MOTION_THRESHOLD: f64 = 0.05;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct LioTuning {
     /// Voxel size used to thin each frame before the update (centroids).
@@ -289,6 +292,26 @@ impl LioOdometry {
         }
     }
 
+    /// Spread (rad/s) of the gyro readings averaged over `window`-second buckets.
+    pub fn window_spread(samples: &[ImuSample], window: f64) -> f64 {
+        let Some(t0) = samples.first().map(|s| s.time) else { return 0.0 };
+        let mut buckets: Vec<(DVec3, f64)> = Vec::new();
+        for s in samples {
+            let k = ((s.time - t0) / window) as usize;
+            if buckets.len() <= k {
+                buckets.resize(k + 1, (DVec3::ZERO, 0.0));
+            }
+            buckets[k].0 += s.gyro.as_dvec3();
+            buckets[k].1 += 1.0;
+        }
+        let means: Vec<DVec3> = buckets.iter().filter(|b| b.1 >= 3.0).map(|b| b.0 / b.1).collect();
+        if means.len() < 2 {
+            return 0.0;
+        }
+        let mean = means.iter().sum::<DVec3>() / means.len() as f64;
+        (means.iter().map(|m| (*m - mean).length_squared()).sum::<f64>() / means.len() as f64).sqrt()
+    }
+
     fn initialize(&mut self) -> bool {
         self.pending.sort_by(|a, b| a.time.total_cmp(&b.time));
         let (Some(first), Some(last)) = (self.pending.first().copied(), self.pending.last().copied()) else {
@@ -313,9 +336,10 @@ impl LioOdometry {
         let norm = accel.length();
         // The L2 reports m/s²; accept g units too.
         self.accel_scale = if (0.5..1.5).contains(&norm) { 9.81 } else { 1.0 };
-        // Was the sensor actually held still? Walking shows up clearly in the gyro spread.
-        let gyro_spread = (still.iter().map(|s| (s.gyro.as_dvec3() - gyro).length_squared()).sum::<f64>() / n).sqrt();
-        let moving = gyro_spread > 0.05;
+        // Was the sensor actually held still? Judge from the gyro averaged over 0.1 s
+        // windows: the L2's IMU picks up strong high-frequency vibration from its motor
+        // (≈0.06 rad/s per sample even at rest), while hand and walking motion is slow.
+        let moving = Self::window_spread(still, 0.1) > START_MOTION_THRESHOLD;
         self.status.started_moving = moving;
         let g = if moving { 9.81 } else { norm * self.accel_scale };
         self.gravity = DVec3::new(0.0, 0.0, -g);

@@ -367,6 +367,14 @@ fn inspect(data: &Data, o: &Opts) {
     let sg = (still.iter().map(|s| (s.gyro - mg).length_squared()).sum::<f32>() / n).sqrt();
     let sa = (still.iter().map(|s| (s.accel - ma).length_squared()).sum::<f32>() / n).sqrt();
     println!("first second ({} samples): gyro mean {:.4?} spread {:.4}", still.len(), mg.to_array(), sg);
+    let owned: Vec<ImuSample> = still.iter().map(|s| **s).collect();
+    let ws = LioOdometry::window_spread(&owned, 0.1);
+    println!(
+        "  gyro spread of 0.1 s averages {:.4} rad/s: the start counts as {} (threshold {})",
+        ws,
+        if ws > lidar_kit::odometry::START_MOTION_THRESHOLD { "MOVING" } else { "still" },
+        lidar_kit::odometry::START_MOTION_THRESHOLD
+    );
     println!("  accel mean {:.3?} |a| {:.3} spread {:.3}", ma.to_array(), ma.length(), sa);
     let mut gn: Vec<f64> = imu.iter().map(|s| s.gyro.length() as f64).collect();
     let mut an: Vec<f64> = imu.iter().map(|s| s.accel.length() as f64).collect();
@@ -475,5 +483,44 @@ fn inspect(data: &Data, o: &Opts) {
         let j = (0..3).max_by(|&a, &b| c[i][a].abs().total_cmp(&c[i][b].abs())).unwrap();
         println!("  gyro {axis} ≈ {:+.3} × lidar {} (corr {:+.2})", slope[i][j], ["x", "y", "z"][j], c[i][j]);
     }
-    println!("(expected for a healthy L2: identity correlation, scales ≈ +1.0, shift near 0)");
+
+    // Full fit: lidar rate = N · gyro (the gyro is the cleaner side), so gyro = N⁻¹ · lidar
+    // rate. Split N⁻¹ into a rotation (IMU frame vs lidar frame) and per-axis scales.
+    let mut pairs = Vec::new();
+    for (a, b, w) in &rates {
+        if let Some(g) = mean_gyro(a + lag, b + lag) {
+            pairs.push((g.as_dvec3(), w.as_dvec3()));
+        }
+    }
+    let (mut wg, mut gg) = (glam::DMat3::ZERO, glam::DMat3::ZERO);
+    for (g, w) in &pairs {
+        wg += outer(*w, *g);
+        gg += outer(*g, *g);
+    }
+    if gg.determinant().abs() > 1e-12 && wg.determinant().abs() > 1e-12 {
+        let n_mat = wg * gg.inverse();
+        let m = n_mat.inverse(); // gyro = m · lidar rate
+                                 // Polar decomposition m = R·S by iteration.
+        let mut r = m;
+        for _ in 0..50 {
+            r = (r + r.inverse().transpose()) * 0.5;
+        }
+        let s_mat = r.transpose() * m;
+        let q = glam::DQuat::from_mat3(&r);
+        let (axis, angle) = q.to_axis_angle();
+        println!(
+            "full fit: the gyro frame is rotated {:.1}° about ({:+.2}, {:+.2}, {:+.2}) from the lidar frame{}",
+            angle.to_degrees(),
+            axis.x,
+            axis.y,
+            axis.z,
+            if r.determinant() < 0.0 { " (and mirrored!)" } else { "" }
+        );
+        println!("  gyro scale per axis ≈ {:.2}, {:.2}, {:.2}", s_mat.x_axis.x, s_mat.y_axis.y, s_mat.z_axis.z);
+    }
+    println!("(expected for a healthy L2: identity correlation, scales ≈ +1.0, rotation near 0°, shift near 0)");
+}
+
+fn outer(a: glam::DVec3, b: glam::DVec3) -> glam::DMat3 {
+    glam::DMat3::from_cols(a * b.x, a * b.y, a * b.z)
 }

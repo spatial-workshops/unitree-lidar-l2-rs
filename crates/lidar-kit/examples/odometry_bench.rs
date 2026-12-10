@@ -30,7 +30,14 @@ fn speed() -> f64 {
 }
 
 fn sim_pose(t: f64) -> Pose {
-    walking_pose(if t > STILL { STILL + (t - STILL) * speed() } else { t }, STILL)
+    let p = walking_pose(if t > STILL { STILL + (t - STILL) * speed() } else { t }, STILL);
+    // SIDEWAYS=1: carry the lidar on its side, its −X axis pointing up (as in a real recording).
+    static SIDEWAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *SIDEWAYS.get_or_init(|| std::env::var_os("SIDEWAYS").is_some()) {
+        Pose::new(p.rotation * glam::Quat::from_rotation_y(std::f32::consts::FRAC_PI_2), p.translation)
+    } else {
+        p
+    }
 }
 
 fn truth(t_lidar: f64) -> Pose {
@@ -53,7 +60,8 @@ fn generate(seconds: f64, seed: u64, noise: SimNoise) -> Data {
     let mut recorder = std::env::var("DUMP")
         .ok()
         .map(|p| lidar_kit::recording::RawRecorder::create(std::path::Path::new(&p)).expect("create dump"));
-    let (rate, imu_rate) = (216.0, 250.0);
+    let imu_rate: f64 = std::env::var("IMU_HZ").ok().and_then(|v| v.parse().ok()).unwrap_or(250.0);
+    let rate = 216.0;
     let (mut t_pts, mut t_imu) = (0.0f64, 0.0f64);
     let mut data = Data { points: Vec::new(), imu: Vec::new(), packets: Vec::new() };
     while t_pts < seconds {
@@ -227,6 +235,8 @@ fn main() {
             "no_imu_offset" => noise.imu_offset = Vec3::ZERO,
             "no_range" => (noise.range_sigma, noise.range_sigma_per_m) = (0.0005, 0.0),
             "no_imu_noise" => (noise.gyro_sigma, noise.accel_sigma) = (0.0, 0.0),
+            // Per-sample noise measured at rest on a real L2 (motor vibration included).
+            "l2real" => (noise.gyro_sigma, noise.accel_sigma) = (0.063, 0.56),
             "" => {}
             _ => panic!("unknown NOISE option {n}"),
         }

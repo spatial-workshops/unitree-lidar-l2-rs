@@ -233,7 +233,7 @@ How it works (`crates/lidar-kit/src/odometry/lio.rs`). The design follows Unitre
 | Step | What happens |
 |---|---|
 | Timestamps | Every point gets its own time (packet stamp + per-sample time step, as in the Unitree SDK). IMU samples use the same lidar clock. |
-| Initialization | During the still second, the mean accelerometer reading gives gravity (the map's +Z) and the mean gyro reading gives the gyro bias. If the sensor was actually moving, the app says so and lets the filter settle before points are kept. |
+| Initialization | During the still second, the mean accelerometer reading gives gravity (the map's +Z) and the mean gyro reading gives the gyro bias. Any orientation works, including holding the lidar on its side. If the sensor was actually moving, the app says so and lets the filter settle before points are kept. Motion is judged from 0.1 s averages of the gyro, because the L2's IMU (1 kHz on current firmware) picks up strong vibration from the lidar's motor: about 0.06 rad/s and 0.6 m/s² per sample even at rest. |
 | IMU propagation | An iterated error-state Kalman filter carries orientation, position, velocity and both IMU biases. Each 250 Hz IMU sample propagates the state and its covariance. |
 | Deskew | Points are collected in 0.1 s frames. The IMU-propagated pose history moves every point to where the sensor was when that point was measured, which removes the smear from walking and turning during the sweep. |
 | Update | Each frame is thinned to 20 cm voxel centroids. Every centroid is matched to a plane fitted to its 5 nearest map points, and the point-to-plane distances correct the state over a few iterations (rayon-parallel). |
