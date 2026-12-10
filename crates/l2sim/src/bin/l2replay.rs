@@ -467,8 +467,8 @@ fn inspect(data: &Data, o: &Opts) {
         (o.imu_offset_ms - lag * 1e3)
     );
     println!("correlation (rows: gyro x,y,z; columns: lidar rotation x,y,z):");
-    for i in 0..3 {
-        println!("  {:+.2} {:+.2} {:+.2}", c[i][0], c[i][1], c[i][2]);
+    for row in &c {
+        println!("  {:+.2} {:+.2} {:+.2}", row[0], row[1], row[2]);
     }
     for (i, axis) in ["x", "y", "z"].iter().enumerate() {
         let j = (0..3).max_by(|&a, &b| c[i][a].abs().total_cmp(&c[i][b].abs())).unwrap();
