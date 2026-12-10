@@ -286,8 +286,7 @@ fn main() {
 
     let which = std::env::var("ENGINES").unwrap_or_else(|_| "icp,lio".into());
     if which.contains("icp") {
-        let mut config = HandheldConfig::default();
-        config.use_imu = std::env::var_os("ICP_NO_IMU").is_none();
+        let mut config = HandheldConfig { use_imu: std::env::var_os("ICP_NO_IMU").is_none(), ..Default::default() };
         if let Some(f) = std::env::var("ICP_FRAME").ok().and_then(|v| v.parse().ok()) {
             config.frame_duration = f;
         }
