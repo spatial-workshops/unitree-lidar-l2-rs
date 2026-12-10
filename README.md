@@ -197,7 +197,7 @@ on the right. Closing the controls window quits the app. If you close the 3D win
 5. **Display** settings:
    - *Colour by* height, distance or intensity (Turbo rainbow colour map, with the range clipped
      to the 2nd–98th percentile)
-   - point size
+   - point size, and how many points to draw while you move the view (see *Large clouds*)
    - a 1 m ground grid, the axes (X red, Y green, Z blue) and, for handheld scans, the sensor path
    - **Level with gravity (IMU)** (on by default) rotates the live view and static scans so that
      gravity, measured by the lidar's IMU, points down −Z and the floor is the XY plane,
@@ -248,8 +248,11 @@ recording.
 mounting face, **+X points away from the cable outlet**, +Y is 90° counter‑clockwise from X, and
 **+Z is up**.
 
-**Large clouds.** While you orbit a cloud of more than 2 M points, the renderer draws an even 2 M
-point subsample. It draws the full cloud again a quarter of a second after you stop.
+**Large clouds.** While you orbit, pan or zoom a cloud bigger than the point budget, the
+renderer draws an even subsample of that many points. It draws the full cloud again a quarter
+of a second after you stop. *Display › Fewer points while moving the view* turns this on or
+off, and its slider sets the budget from 1 M to 10 M points (default 2 M). A fast GPU can
+afford more; turn it off to always draw every point.
 
 ---
 
@@ -391,7 +394,7 @@ One JSON object per line. Commands are tagged by `cmd`:
 | `start_scan` | `mode` (`static`\|`handheld`), `duration` (s), `use_imu` |
 | `finish_scan` | — (ends a handheld scan early) |
 | `set_source` | `source` (`live`\|`scan`) |
-| `display` | `settings`: `color_field`, `point_size`, `show_grid`, `show_axes`, `show_trajectory`, `level_with_gravity` |
+| `display` | `settings`: `color_field`, `point_size`, `show_grid`, `show_axes`, `show_trajectory`, `level_with_gravity`, `limit_points_while_moving`, `interactive_point_budget` |
 | `range_filter` | `min`, `max` (m) |
 | `set_filters` | `settings`: `drop_strays`, `min_intensity`, `prefer_close`, `smooth`, `smooth_radius` (m), `voxel`, `voxel_size` (m) |
 | `show_filtered` | `on` (show the filtered scan, and export it) |

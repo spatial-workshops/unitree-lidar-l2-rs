@@ -32,8 +32,9 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{Key, ModifiersState};
 use winit::window::{Window, WindowId};
 
-/// While orbiting/panning, clouds larger than this draw a subset to stay fluid.
-const INTERACTIVE_POINT_BUDGET: usize = 2_000_000;
+/// Clouds bigger than this are uploaded in interleaved order, so that any prefix is an even
+/// subsample (the smallest interactive point budget the UI offers).
+const INTERLEAVE_ABOVE: usize = l2_ipc::POINT_BUDGET_RANGE.0 as usize;
 const INTERACTION_SETTLE: Duration = Duration::from_millis(250);
 const TICK_INTERVAL: Duration = Duration::from_millis(100);
 /// Live window uploads per second.
@@ -167,7 +168,7 @@ impl App {
             match update {
                 DisplayUpdate::Static { points, fit, recolor } => {
                     gpu.showing_live = false;
-                    if points.len() > INTERACTIVE_POINT_BUDGET {
+                    if points.len() > INTERLEAVE_ABOVE {
                         gpu.set_static_points(&interleaved(&points));
                     } else {
                         gpu.set_static_points(&points);
@@ -256,8 +257,10 @@ impl App {
         // Level of detail: thin out big clouds while the camera moves, then draw everything
         // again once the interaction stops.
         let interacting = self.last_interaction.elapsed() < INTERACTION_SETTLE;
+        let (lo, hi) = l2_ipc::POINT_BUDGET_RANGE;
+        let budget = self.settings.interactive_point_budget.clamp(lo, hi) as usize;
         let point_budget =
-            (interacting && gpu.static_count() > INTERACTIVE_POINT_BUDGET).then_some(INTERACTIVE_POINT_BUDGET);
+            (self.settings.limit_points_while_moving && interacting && gpu.static_count() > budget).then_some(budget);
         self.drawn_with_budget = point_budget.is_some();
         let field = self.settings.color_field;
         gpu.render(&DrawParams {

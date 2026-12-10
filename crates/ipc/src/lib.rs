@@ -65,6 +65,21 @@ pub struct DisplaySettings {
     /// Rotate live points and static scans so gravity (from the IMU) points along −Z.
     #[serde(default = "default_true")]
     pub level_with_gravity: bool,
+    /// While the camera moves, draw at most `interactive_point_budget` points of a big cloud
+    /// (the full cloud is drawn again once it stops). Off: always draw everything.
+    #[serde(default = "default_true")]
+    pub limit_points_while_moving: bool,
+    #[serde(default = "default_point_budget")]
+    pub interactive_point_budget: u32,
+}
+
+/// Default number of points drawn while the camera moves.
+pub const DEFAULT_POINT_BUDGET: u32 = 2_000_000;
+/// Range offered for the interactive point budget.
+pub const POINT_BUDGET_RANGE: (u32, u32) = (1_000_000, 10_000_000);
+
+fn default_point_budget() -> u32 {
+    DEFAULT_POINT_BUDGET
 }
 
 fn default_true() -> bool {
@@ -80,6 +95,8 @@ impl Default for DisplaySettings {
             show_axes: true,
             show_trajectory: true,
             level_with_gravity: true,
+            limit_points_while_moving: true,
+            interactive_point_budget: DEFAULT_POINT_BUDGET,
         }
     }
 }

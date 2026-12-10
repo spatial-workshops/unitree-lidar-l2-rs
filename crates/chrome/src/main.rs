@@ -17,7 +17,10 @@ use gpui::{
     KeyDownEvent, Menu, MenuItem, MouseButton, MouseDownEvent, MouseMoveEvent, PathPromptOptions, Pixels, Point,
     SharedString, Window, WindowBounds, WindowOptions,
 };
-use l2_ipc::{Command, ConnectionState, DisplaySettings, DisplaySource, EngineState, Event, HandheldInfo, ScanMode};
+use l2_ipc::{
+    Command, ConnectionState, DisplaySettings, DisplaySource, EngineState, Event, HandheldInfo, ScanMode,
+    POINT_BUDGET_RANGE,
+};
 use lidar_kit::{ColorField, FilterReport, FilterSettings, WorkMode};
 use prefs::Prefs;
 use renderer_process::{Incoming, RendererProcess};
@@ -87,7 +90,13 @@ struct Controls {
     renderer_geometry: RendererGeometry,
     error: Option<(String, String)>,
     notice: Option<String>,
-    slider_bounds: Rc<Cell<Bounds<Pixels>>>,
+    slider_bounds: [Rc<Cell<Bounds<Pixels>>>; 2],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Slider {
+    PointSize = 0,
+    PointBudget = 1,
 }
 
 impl Controls {
@@ -120,7 +129,7 @@ impl Controls {
             renderer_geometry: geometry,
             error: None,
             notice: None,
-            slider_bounds: Rc::new(Cell::new(Bounds::default())),
+            slider_bounds: Default::default(),
         };
         this.start_renderer(cx);
         this
@@ -491,32 +500,44 @@ impl Controls {
             .when(focused, |d| d.child(div().ml(px(1.)).w(px(1.)).h(px(14.)).bg(color(TEXT))))
     }
 
-    // --- Point-size slider ---
+    // --- Sliders ---
 
-    fn set_point_size_at(&mut self, x: Pixels) {
-        let b = self.slider_bounds.get();
+    /// Moves slider `which` to the pointer's x position.
+    fn set_slider_at(&mut self, which: Slider, x: Pixels) {
+        let b = self.slider_bounds[which as usize].get();
         let width = f32::from(b.size.width);
         if width <= 0.0 {
             return;
         }
         let t = ((f32::from(x) - f32::from(b.origin.x)) / width).clamp(0.0, 1.0);
-        let (lo, hi) = POINT_SIZE_RANGE;
-        let value = ((lo + t * (hi - lo)) * 2.0).round() / 2.0; // half-pixel steps
-        if value != self.prefs.display.point_size {
-            self.set_display(|d| d.point_size = value);
+        match which {
+            Slider::PointSize => {
+                let (lo, hi) = POINT_SIZE_RANGE;
+                let value = ((lo + t * (hi - lo)) * 2.0).round() / 2.0; // half-pixel steps
+                if value != self.prefs.display.point_size {
+                    self.set_display(|d| d.point_size = value);
+                }
+            }
+            Slider::PointBudget => {
+                let (lo, hi) = POINT_BUDGET_RANGE;
+                let millions = (lo as f32 + t * (hi - lo) as f32) / 1e6;
+                let value = ((millions * 2.0).round() / 2.0 * 1e6) as u32; // 0.5 M steps
+                if value != self.prefs.display.interactive_point_budget {
+                    self.set_display(|d| d.interactive_point_budget = value);
+                }
+            }
         }
     }
 
-    fn point_size_slider(&self, cx: &Context<Self>) -> impl IntoElement {
-        let bounds = self.slider_bounds.clone();
-        let (lo, hi) = POINT_SIZE_RANGE;
-        let t = ((self.prefs.display.point_size - lo) / (hi - lo)).clamp(0.0, 1.0);
+    /// A horizontal slider at fraction `t` (0…1) of its track.
+    fn slider(&self, which: Slider, t: f32, disabled: bool, cx: &Context<Self>) -> impl IntoElement {
+        let bounds = self.slider_bounds[which as usize].clone();
+        let t = t.clamp(0.0, 1.0);
         div()
-            .id("point-size")
+            .id(("slider", which as usize))
             .relative()
             .flex_1()
             .h(px(20.))
-            .cursor(gpui::CursorStyle::PointingHand)
             .child(canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().size_full())
             .child(div().absolute().top(px(8.5)).h(px(3.)).w_full().rounded_full().bg(color(FIELD_BG)))
             .child(div().absolute().top(px(8.5)).h(px(3.)).w(gpui::relative(t)).rounded_full().bg(color(ACCENT)))
@@ -532,19 +553,23 @@ impl Controls {
                     .border_1()
                     .border_color(color(0x77777d)),
             )
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, e: &MouseDownEvent, _, cx| {
-                    this.set_point_size_at(e.position.x);
-                    cx.notify();
-                }),
-            )
-            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
-                if e.pressed_button == Some(MouseButton::Left) {
-                    this.set_point_size_at(e.position.x);
-                    cx.notify();
-                }
-            }))
+            .when(disabled, |d| d.opacity(0.4))
+            .when(!disabled, |d| {
+                d.cursor(gpui::CursorStyle::PointingHand)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                            this.set_slider_at(which, e.position.x);
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
+                        if e.pressed_button == Some(MouseButton::Left) {
+                            this.set_slider_at(which, e.position.x);
+                            cx.notify();
+                        }
+                    }))
+            })
     }
 
     // --- Sections ---
@@ -1014,11 +1039,55 @@ impl Controls {
                         .items_center()
                         .gap_3()
                         .child(div().text_sm().text_color(color(SECONDARY)).child("Point size"))
-                        .child(self.point_size_slider(cx))
+                        .child(self.slider(
+                            Slider::PointSize,
+                            (d.point_size - POINT_SIZE_RANGE.0) / (POINT_SIZE_RANGE.1 - POINT_SIZE_RANGE.0),
+                            false,
+                            cx,
+                        ))
                         .child(
                             div().w(px(28.)).text_sm().text_color(color(TEXT)).child(format!("{:.1}", d.point_size)),
                         ),
                 )
+                .child(checkbox(
+                    "budget",
+                    "Fewer points while moving the view",
+                    d.limit_points_while_moving,
+                    false,
+                    cx,
+                    |this: &mut Self, cx| {
+                        this.set_display(|d| d.limit_points_while_moving = !d.limit_points_while_moving);
+                        cx.notify();
+                    },
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(div().text_sm().text_color(color(SECONDARY)).child("At most"))
+                        .child(self.slider(
+                            Slider::PointBudget,
+                            (d.interactive_point_budget as f32 - POINT_BUDGET_RANGE.0 as f32)
+                                / (POINT_BUDGET_RANGE.1 - POINT_BUDGET_RANGE.0) as f32,
+                            !d.limit_points_while_moving,
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .w(px(44.))
+                                .flex_none()
+                                .whitespace_nowrap()
+                                .text_sm()
+                                .text_color(color(TEXT))
+                                .when(!d.limit_points_while_moving, |d| d.opacity(0.4))
+                                .child(format!("{:.1} M", d.interactive_point_budget as f32 / 1e6)),
+                        ),
+                )
+                .child(caption(
+                    "While you orbit, pan or zoom, bigger clouds draw an even subset so the view stays \
+                     smooth; the full cloud returns when you stop. Turn off to always draw every point.",
+                ))
                 .child(checkbox("grid", "Ground grid (1 m)", d.show_grid, false, cx, |this: &mut Self, cx| {
                     this.set_display(|d| d.show_grid = !d.show_grid);
                     cx.notify();
