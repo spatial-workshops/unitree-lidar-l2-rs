@@ -1,0 +1,17 @@
+[package]
+name = "lidar-kit"
+description = "Unitree L2 4D LiDAR: UDP protocol, capture, PLY files and handheld lidar-inertial odometry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+glam = "0.30"
+rayon = "1"
+rustc-hash = "2"
+serde = { workspace = true }
+socket2 = { version = "0.6", features = ["all"] }
+thiserror = "2"

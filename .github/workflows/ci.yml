@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libx11-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev \
+            libssl-dev libvulkan-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build (release, all crates)
+        run: cargo build --release --workspace --all-targets
+
+      - name: Tests (release, so the odometry simulations run at real speed)
+        run: cargo test --release --workspace -- --nocapture
+
+      - name: Clippy
+        run: cargo clippy --release --workspace --all-targets
+
+      - name: Smoke-test the tools
+        run: |
+          ./target/release/l2sim &
+          SIM=$!
+          sleep 1
+          ./target/release/l2probe --lidar-ip 127.0.0.1 --seconds 2
+          kill $SIM
+
+      - name: Package
+        run: scripts/build.sh release
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: l2-viewer-${{ runner.os }}-${{ github.sha }}
+          path: build/
+          retention-days: 14

@@ -1,0 +1,19 @@
+[package]
+name = "l2-viewer"
+description = "L2 Viewer: capture and view point clouds from the Unitree L2 4D LiDAR (GPUI controls window)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+dirs = "6"
+futures = "0.3"
+gpui = "0.2"
+l2-ipc = { workspace = true }
+lidar-kit = { workspace = true }
+log = { workspace = true }
+env_logger = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
