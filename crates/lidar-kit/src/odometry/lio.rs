@@ -20,6 +20,7 @@
 // Index loops read most clearly in matrix code.
 #![allow(clippy::needless_range_loop)]
 
+use super::gyro::GyroIntegrator;
 use super::handheld::{HandheldConfig, HandheldPhase, HandheldStatus, OdometryOutput};
 use super::linalg::{identity, mat_vec, mul, mul_t, spd_inverse, sym_eigen3, symmetrize, zeros, Mat};
 use super::pose::{rotation_between, ImuSample, Pose, TimedPoint};
@@ -47,6 +48,17 @@ pub const MAX_SPEED: f64 = 3.0;
 /// IMU gaps longer than this (s) are bridged at constant velocity instead of integrating
 /// the last reading across them.
 const MAX_IMU_GAP: f64 = 0.05;
+
+/// One turn of the L2's scanning head (s): the time it takes to see the whole circle.
+const HEAD_TURN: f64 = 0.18;
+/// After starting on the move, how long the filter settles before points are kept (s).
+const SETTLE_TIME: f64 = 2.0;
+/// `LioTuning::gyro_bias_cov` while it settles.
+const SETTLING_GYRO_BIAS_COV: f64 = 1e-4;
+
+/// Least spread (m) of a plane's points when lining up two head turns. One turn is sparse: each
+/// sweep is a line of points, and a plane through a line can face any way.
+const MIN_PLANE_SPREAD: f64 = 0.08;
 
 /// Filter tuning. The defaults suit an L2 carried by hand.
 
@@ -79,7 +91,11 @@ impl Default for LioTuning {
             // 5.55 Hz head rotation, held upright or on its side).
             gyro_cov: 0.01,
             accel_cov: 0.5,
-            gyro_bias_cov: 1e-4,
+            // Large on purpose. The L2's gyro error isn't a slowly wandering constant: on a
+            // real scan it swung by up to ≈0.6 rad/s within seconds of turning, while the
+            // lidar showed the true rate. Held nearly constant (1e-4), the filter follows
+            // the gyro off the map; from 0.1 to 3000 that scan tracks to the end.
+            gyro_bias_cov: 0.3,
             accel_bias_cov: 1e-4,
             max_iterations: 5,
         }
@@ -409,21 +425,70 @@ impl LioOdometry {
         }
 
         // The sensor was still: no deskewing for the first frame. If it was already
-        // moving, seed the map from a single frame's worth of points only, which smears
-        // far less; the rest is dropped.
+        // moving, seed the map from the last two turns of the head only, deskewed with the
+        // gyro and the speed that lines the two turns up; the rest is dropped.
         let mut frame = std::mem::take(&mut self.pending);
-        if moving {
-            let start = last.time - self.config.frame_duration;
-            frame.retain(|tp| tp.time >= start);
-            self.settle_until = last.time + 2.0;
-        }
         let r = DMat3::from_quat(self.x.rot);
-        let body: Vec<Vec3> =
-            frame.iter().map(|tp| (tp.point.position().as_dvec3() + self.lidar_in_imu).as_vec3()).collect();
+        let body: Vec<Vec3> = if moving {
+            frame.retain(|tp| tp.time >= last.time - 2.0 * HEAD_TURN);
+            self.settle_until = last.time + SETTLE_TIME;
+            let (body, velocity) = self.align_two_turns(&frame, &window, last.time);
+            self.x.vel = r * velocity;
+            body
+        } else {
+            frame.iter().map(|tp| (tp.point.position().as_dvec3() + self.lidar_in_imu).as_vec3()).collect()
+        };
         self.integrate(&frame, &body, r, self.x.pos, true, true);
         self.status.phase = HandheldPhase::Tracking;
         self.status.imu_in_sync = true;
         true
+    }
+
+    /// For a start on the move: finds the velocity (IMU frame at `end`) that lines up the last
+    /// two turns of the head, with the gyro supplying the rotation. Returns the points
+    /// deskewed into the IMU frame at `end`, and that velocity.
+    fn align_two_turns(&self, frame: &[TimedPoint], imu: &[ImuSample], end: f64) -> (Vec<Vec3>, DVec3) {
+        let mut gyro = GyroIntegrator::default();
+        for s in imu {
+            gyro.add(s);
+        }
+        let rotated: Vec<Vec3> = frame
+            .iter()
+            .map(|tp| {
+                let p = tp.point.position() + self.lidar_in_imu.as_vec3();
+                gyro.relative_rotation(tp.time, end).map_or(p, |r| r * p)
+            })
+            .collect();
+        let deskew = |v: DVec3| -> Vec<Vec3> {
+            rotated.iter().zip(frame).map(|(p, tp)| *p + (v * (tp.time - end)).as_vec3()).collect()
+        };
+        let split = frame.partition_point(|tp| tp.time < end - HEAD_TURN);
+        let max_d2 = (3.0 * self.tuning.map_resolution).powi(2);
+        let mut velocity = DVec3::ZERO;
+        for _ in 0..10 {
+            let body = deskew(velocity);
+            let mut first_turn = VoxelMap::new(self.tuning.map_resolution, 1);
+            first_turn.add(voxel_centroids(&body[..split], self.tuning.map_resolution));
+            let (mut a, mut b) = (DMat3::IDENTITY * 1e-3, DVec3::ZERO);
+            for q in voxel_centroids(&body[split..], self.tuning.scan_voxel) {
+                let mut nn = [Vec3::ZERO; K];
+                if first_turn.knn::<K>(q, max_d2, &mut nn) < K || !spans_a_plane(&nn, MIN_PLANE_SPREAD) {
+                    continue;
+                }
+                let Some((n, d)) = fit_plane(&nn, self.tuning.plane_threshold) else { continue };
+                let res = n.dot(q.as_dvec3()) + d;
+                a += DMat3::from_cols(n * n.x, n * n.y, n * n.z);
+                b -= n * res;
+            }
+            // The two turns are one head turn apart, so a gap of d means a speed error of
+            // d / HEAD_TURN.
+            let step = a.inverse() * b / HEAD_TURN;
+            velocity = (velocity + step).clamp_length_max(MAX_SPEED);
+            if step.length() < 1e-3 {
+                break;
+            }
+        }
+        (deskew(velocity), velocity)
     }
 
     fn next_frame_end(&self) -> Option<f64> {
@@ -472,10 +537,13 @@ impl LioOdometry {
         self.p = mul_t(&fp, &f);
         let t = &self.tuning;
         let dt2 = dt * dt;
+        // While settling after a start on the move, the map is still too thin to correct the
+        // gyro from; over so short a time the gyro is the better guide.
+        let gyro_bias_cov = if self.time < self.settle_until { SETTLING_GYRO_BIAS_COV } else { t.gyro_bias_cov };
         for i in 0..3 {
             self.p[ROT + i][ROT + i] += t.gyro_cov * dt2;
             self.p[VEL + i][VEL + i] += t.accel_cov * dt2;
-            self.p[BG + i][BG + i] += t.gyro_bias_cov * dt2;
+            self.p[BG + i][BG + i] += gyro_bias_cov * dt2;
             self.p[BA + i][BA + i] += t.accel_bias_cov * dt2;
         }
         step
@@ -761,6 +829,22 @@ impl LioOdometry {
         self.status.map_voxels = self.map.voxel_count();
         self.status.output_points = self.output.len();
     }
+}
+
+/// Whether `pts` spread at least `min_spread` (m, RMS) in two directions. Points along one line
+/// don't fix a plane's normal.
+fn spans_a_plane(pts: &[Vec3; K], min_spread: f64) -> bool {
+    let c = pts.iter().fold(DVec3::ZERO, |s, p| s + p.as_dvec3()) / K as f64;
+    let mut cov = [[0.0f64; 3]; 3];
+    for p in pts {
+        let a = (p.as_dvec3() - c).to_array();
+        for i in 0..3 {
+            for j in 0..3 {
+                cov[i][j] += a[i] * a[j] / K as f64;
+            }
+        }
+    }
+    sym_eigen3(cov).0[1] > min_spread * min_spread
 }
 
 /// Plane through `pts` as (unit normal, offset) with n·x + d = 0, if they are flat enough.

@@ -265,10 +265,12 @@ Choose **Mode › Handheld** in the *Scan* section, pick a maximum duration and 
 frame's rotation, and KISS-ICP-style point-to-point ICP against a local voxel map finds the
 pose. It never integrates the accelerometer, so it can't build up a false speed, and its speed
 is capped at 3 m/s. **Lidar-inertial tracking (experimental)**, under *Use IMU*, switches to
-the Kalman filter described below. It is sharper in simulation, but on real long scans (a
-15 m hall, the lidar held on its side) it drifted far outside the room, so it is off until
-that is understood. If you try it, record the raw data (*Files › Record Raw Data*) so a
-failing scan can be replayed with `l2replay --compare`.
+the Kalman filter described below. It is sharper in simulation and
+on a real 2-minute scan of a furnished studio with the lidar held on its side. An earlier
+version ran far outside the room on that scan because it trusted the L2's gyro too much (see
+*Gyro drift* below). It stays off by default until it has been checked on more real scans. If
+you try it, record the raw data (*Files › Record Raw Data*) so a failing scan can be replayed
+with `l2replay --compare`.
 
 1. **Hold the lidar still for about 1 second** ("Hold still — calibrating…"). The app measures
    gravity, so the map comes out level with +Z up, and the gyro's bias.
@@ -304,9 +306,15 @@ and an IMU matched to a real unit (1 kHz, with motor vibration of about 0.06 rad
 trajectory error is about 7 mm RMS and walls come out as thick as the range noise allows
 (about 11.6 / 14 mm median / 90th percentile). Scan matching alone, as before, drifts by
 tens of centimetres on that scan pattern (walls 15 / 25 mm). Held on its side (`SIDEWAYS=1`),
-the filter's error is about 23 mm and walls 12.5 / 19 mm. The L2's range accuracy is
+the filter's error is about 25 mm and walls 13.4 / 20 mm. The L2's range accuracy is
 specified as ≤2 cm, so some fuzz is the sensor itself; `l2replay --static` (below) measures
 it for your room.
+
+**Gyro drift.** On a real scan, the L2's gyro reported turning up to about 0.6 rad/s faster or
+slower than the lidar points showed, with the error building up and fading over a few seconds
+as the lidar was turned. The cause inside the lidar isn't known. The filter used to treat the
+gyro's error as nearly constant, so the gyro pulled it off the map. It now lets the lidar
+points correct that error continuously (`gyro_bias_cov` in `LioTuning`).
 
 **Limits.** Tracking can still slip in geometrically featureless places (long blank corridors,
 open fields), where the sidebar shows *frames not registered*. There is no loop closure, so
@@ -370,7 +378,8 @@ The tests check the pipeline end to end:
   noise sources off (`NOISE=ideal`, …), overrides filter settings (`LIO=key=value,…`,
   `FRAME=seconds`), scores the clean-up filters against the true surfaces
   (`FILTERS=all,voxel` or `FILTERS=strays,close,smooth=0.05,voxel=0.02`), can walk a bare
-  15 × 5 × 5 m hall instead of the furnished room (`CORRIDOR=1`), add an accelerometer scale
+  15 × 5 × 5 m hall instead of the furnished room (`CORRIDOR=1`, a made-up stress test, not a
+  model of a real scan), add an accelerometer scale
   error (`ACCEL_SCALE=1.08,1,1`), injects faults
   (`KNOCK=t0:seconds:m/s²` adds an accelerometer jolt, `BLACKOUT=t0:seconds` blinds the lidar,
   `IMU_DROP=t0:seconds` cuts the IMU stream), and can dump the

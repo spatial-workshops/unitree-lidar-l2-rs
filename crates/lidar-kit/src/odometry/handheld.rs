@@ -33,8 +33,9 @@ pub struct HandheldConfig {
     /// Use the IMU: the gyro for prediction and deskewing (turn off to compare).
     pub use_imu: bool,
     /// With the IMU on, track with the lidar-inertial filter (gyro and accelerometer)
-    /// instead of gyro-aided scan matching. Off by default: on some real L2 recordings the
-    /// filter drifted far off over long scans, while scan matching stayed in the room.
+    /// instead of gyro-aided scan matching. Off by default while it is checked on more
+    /// real scans: it used to run away on them, because it trusted the L2's gyro too much
+    /// (see `LioTuning::gyro_bias_cov`).
     pub lidar_inertial: bool,
     /// Deskew points within each frame.
     pub deskew: bool,

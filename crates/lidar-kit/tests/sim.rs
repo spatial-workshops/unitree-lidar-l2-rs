@@ -230,6 +230,42 @@ fn recovers_from_a_jolt_instead_of_running_away() {
 }
 
 #[test]
+fn lidar_inertial_tracking_survives_a_drifting_gyro() {
+    // On a real scan (lidar on its side, turning while walking) the L2's gyro error swung by
+    // up to ≈0.6 rad/s over a few seconds. A filter that takes the error for nearly constant
+    // follows the gyro off the map.
+    let mut lidar = FakeLidar::new(17);
+    lidar.clock_offset = 300.0;
+    lidar.noise = SimNoise::default();
+    let pose = |t: f64| {
+        let p = walking_pose(t, 2.0);
+        Pose::new(p.rotation * glam::Quat::from_rotation_y(std::f32::consts::FRAC_PI_2), p.translation)
+    };
+    let seconds = 25.0;
+    let odometry = run_stream_with(&mut lidar, pose, 0.0, seconds, 1000.0, |s| {
+        let t = (s.time - 302.0).max(0.0);
+        let drift = 0.8 * (std::f64::consts::TAU * t / 10.0).sin();
+        s.gyro += glam::Vec3::new(0.93, 0.37, 0.0) * drift as f32;
+    });
+    assert!(matches!(odometry, HandheldOdometry::Lio(_)));
+    let status = odometry.status().clone();
+    // The map's heading is arbitrary, so compare distances from the start.
+    let moved = (status.pose.translation - odometry.trajectory()[0]).length();
+    let truth = (pose(seconds).translation - pose(0.0).translation).length();
+    let th = surface_thickness(odometry.output(), 0.4);
+    println!(
+        "drifting gyro: {} frames ({} not registered), {:.2} m, moved {moved:.3} m (truth {truth:.3} m), thickness p90 {:.1} mm",
+        status.frames_processed,
+        status.frames_degraded,
+        status.distance_travelled,
+        th.p90 * 1e3
+    );
+    assert_eq!(status.frames_degraded, 0);
+    assert!((moved - truth).abs() < 0.1, "moved {moved} m, truth {truth} m");
+    assert!(th.p90 < 0.025, "wall thickness p90 {} m", th.p90);
+}
+
+#[test]
 fn default_scan_matching_stays_in_the_room_on_a_long_sideways_walk() {
     // The app's default: gyro-aided scan matching, which never integrates the accelerometer.
     // A real L2's IMU (1 kHz, motor vibration), carried on its side, with a hard knock and a
@@ -312,7 +348,8 @@ fn notices_a_start_on_the_move() {
     // The odometry's origin is wherever tracking started, so compare frame-free quantities.
     let start = odometry.trajectory()[0];
     let moved = (status.pose.translation - start).length();
-    let truth_moved = (pose(10.0).translation - pose(4.0).translation).length();
+    // Tracking starts at the end of the 1 s initialization.
+    let truth_moved = (pose(10.0).translation - pose(5.0).translation).length();
     println!("moving start: moved {moved:.3} m, truth {truth_moved:.3} m");
     assert!((moved - truth_moved).abs() < 0.1, "moved {moved} m, truth {truth_moved} m");
 }
