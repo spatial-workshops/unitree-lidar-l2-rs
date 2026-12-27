@@ -231,8 +231,8 @@ fn recovers_from_a_jolt_instead_of_running_away() {
 
 #[test]
 fn lidar_inertial_tracking_survives_a_drifting_gyro() {
-    // On a real scan (lidar on its side, turning while walking) the L2's gyro error swung by
-    // up to ≈0.6 rad/s over a few seconds. A filter that takes the error for nearly constant
+    // On real scans (lidar on its side, turning while walking) the L2's gyro error grew to
+    // ≈1 rad/s over a few seconds and could snap back to zero at once. A filter that takes the error for nearly constant
     // follows the gyro off the map.
     let mut lidar = FakeLidar::new(17);
     lidar.clock_offset = 300.0;
@@ -244,7 +244,7 @@ fn lidar_inertial_tracking_survives_a_drifting_gyro() {
     let seconds = 25.0;
     let odometry = run_stream_with(&mut lidar, pose, 0.0, seconds, 1000.0, |s| {
         let t = (s.time - 302.0).max(0.0);
-        let drift = 0.8 * (std::f64::consts::TAU * t / 10.0).sin();
+        let drift = if t % 12.0 < 6.0 { t % 6.0 / 6.0 } else { -(t % 6.0) / 6.0 };
         s.gyro += glam::Vec3::new(0.93, 0.37, 0.0) * drift as f32;
     });
     assert!(matches!(odometry, HandheldOdometry::Lio(_)));
@@ -370,7 +370,9 @@ fn a_still_start_with_real_l2_imu_noise_is_not_taken_for_motion() {
     let th = surface_thickness(odometry.output(), 0.4);
     println!("real-noise walk: final error {:.1} mm, thickness p90 {:.1} mm", err * 1e3, th.p90 * 1e3);
     assert!(err < 0.03, "final position error {err} m");
-    assert!(th.p90 < 0.016, "wall thickness p90 {} m", th.p90);
+    // About 1 mm above what a perfect gyro would allow: the filter leaves room for the real
+    // one's drift (see `gyro_bias_cov`).
+    assert!(th.p90 < 0.017, "wall thickness p90 {} m", th.p90);
 }
 
 #[test]

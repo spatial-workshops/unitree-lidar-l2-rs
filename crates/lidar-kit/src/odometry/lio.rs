@@ -91,11 +91,12 @@ impl Default for LioTuning {
             // 5.55 Hz head rotation, held upright or on its side).
             gyro_cov: 0.01,
             accel_cov: 0.5,
-            // Large on purpose. The L2's gyro error isn't a slowly wandering constant: on a
-            // real scan it swung by up to ≈0.6 rad/s within seconds of turning, while the
-            // lidar showed the true rate. Held nearly constant (1e-4), the filter follows
-            // the gyro off the map; from 0.1 to 3000 that scan tracks to the end.
-            gyro_bias_cov: 0.3,
+            // Large on purpose. The L2's gyro error isn't a slowly wandering constant: on two
+            // real scans it swung by up to ≈1 rad/s within seconds of turning, and with the
+            // lidar at rest it read 0.6 rad/s, then snapped back to 0. Held nearly constant
+            // (1e-4), the filter follows the gyro off the map; 0.3 still bent one of the
+            // scans by 2 m. From 1 to 30 both scans end where they started.
+            gyro_bias_cov: 3.0,
             accel_bias_cov: 1e-4,
             max_iterations: 5,
         }
@@ -506,8 +507,9 @@ impl LioOdometry {
                 return None;
             }
         }
-        let backlog = latest - candidate;
-        Some(if backlog > 0.5 { self.time + backlog.min(0.3) } else { candidate })
+        // Always regular frames, also when catching up: a frame takes a fraction of its own
+        // duration to process, and longer frames lean harder on the gyro, which can be far off.
+        Some(candidate)
     }
 
     /// One IMU integration step over `dt` with measurement (gyro, accel).
