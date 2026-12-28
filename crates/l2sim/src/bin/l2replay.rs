@@ -131,6 +131,8 @@ fn parse() -> Opts {
                     "lidar_sigma" => t.lidar_sigma = f,
                     "gyro_cov" => t.gyro_cov = f,
                     "accel_cov" => t.accel_cov = f,
+                    "gyro_bias_cov" => t.gyro_bias_cov = f,
+                    "accel_bias_cov" => t.accel_bias_cov = f,
                     "max_iterations" => t.max_iterations = f as usize,
                     _ => usage(),
                 }

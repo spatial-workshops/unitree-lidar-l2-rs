@@ -31,6 +31,7 @@ fn speed() -> f64 {
 }
 
 /// CORRIDOR=1: a bare 15 x 5 x 5 m hall walked end to end and back, instead of the furnished room.
+/// A made-up stress test for places with few features; it doesn't model any real scan.
 fn corridor() -> bool {
     static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *C.get_or_init(|| std::env::var_os("CORRIDOR").is_some())
