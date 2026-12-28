@@ -265,8 +265,8 @@ Choose **Mode › Handheld** in the *Scan* section, pick a maximum duration and 
 frame's rotation, and KISS-ICP-style point-to-point ICP against a local voxel map finds the
 pose. It never integrates the accelerometer, so it can't build up a false speed, and its speed
 is capped at 3 m/s. **Lidar-inertial tracking (experimental)**, under *Use IMU*, switches to
-the Kalman filter described below. It is sharper in simulation and
-on two real scans (over 2 minutes each) of a furnished studio with the lidar held on its side. An earlier
+the Kalman filter described below. It is sharper in simulation and on two
+real scans (over 2 minutes each) of a furnished studio with the lidar held on its side. An earlier
 version ran far outside the room on them because it trusted the L2's gyro too much (see
 *Gyro drift* below). It stays off by default until it has been checked on more real scans. If
 you try it, record the raw data (*Files › Record Raw Data*) so a failing scan can be replayed
@@ -315,7 +315,8 @@ slower than the lidar points showed, with the error building up over a few secon
 lidar was turned. At the end of one scan, with the lidar at rest, it read 0.6 rad/s and then
 snapped back to zero. The cause inside the lidar isn't known. The filter used to treat the
 gyro's error as nearly constant, so the gyro pulled it off the map. It now lets the lidar
-points correct that error continuously (`gyro_bias_cov` in `LioTuning`).
+points correct that error continuously (`gyro_bias_cov` in `LioTuning`). The full story is in
+[docs/handheld-tracking-fixes.md](docs/handheld-tracking-fixes.md).
 
 **Limits.** Tracking can still slip in geometrically featureless places (long blank corridors,
 open fields), where the sidebar shows *frames not registered*. There is no loop closure, so
@@ -490,6 +491,7 @@ third_party/xattr/            Patched copy of xattr 0.2.3 (see below)
 resources/Info.plist          macOS app bundle Info.plist template
 scripts/                      build / run / probe / sim / test / clean
 docs/protocol.md              Notes on the L2 packet format
+docs/handheld-tracking-fixes.md  Why real handheld scans failed, and the fixes
 .github/workflows/ci.yml      CI: build, test and package on Linux and macOS
 ```
 
